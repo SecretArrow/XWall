@@ -69,10 +69,17 @@ fn e2e_full_flow() {
 
 #[test]
 fn e2e_profile_roundtrip() {
-    let dir = std::env::temp_dir().join(format!("xwall-e2e-profile-{}", std::process::id()));
+    // Each test gets its own profile dir; no process-global env needed.
+    let dir = std::env::temp_dir().join(format!(
+        "xwall-e2e-profile-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("XWALL_PROFILE_DIR", &dir);
-    let svc = AppService::new();
+    let svc = AppService::new_with_profile_dir(Some(dir.clone()));
     svc.bootstrap().unwrap();
     {
         let mut apps = svc.apps.lock().unwrap();
@@ -82,11 +89,10 @@ fn e2e_profile_roundtrip() {
     }
     svc.save_profile();
     // New service instance sees the persisted state.
-    let svc2 = AppService::new();
+    let svc2 = AppService::new_with_profile_dir(Some(dir.clone()));
     svc2.bootstrap().unwrap();
     let got = svc2.apps.lock().unwrap().get("c:\\x.exe").cloned();
     assert!(got.is_some_and(|a| a.enabled));
-    std::env::remove_var("XWALL_PROFILE_DIR");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

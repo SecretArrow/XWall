@@ -97,6 +97,8 @@ pub type Result<T> = std::result::Result<T, ServiceError>;
 
 /// The application service.
 pub struct AppService {
+    /// Optional override of the profile directory (test seam).
+    profile_dir: Mutex<Option<std::path::PathBuf>>,
     pub settings: Mutex<Settings>,
     pub apps: Mutex<AppDb>,
     pub rules: Mutex<Vec<Rule>>,
@@ -130,9 +132,16 @@ fn now_ms() -> i64 {
 
 impl AppService {
     pub fn new() -> Self {
+        Self::new_with_profile_dir(None)
+    }
+
+    /// Test seam: use an explicit profile directory instead of the
+    /// default location, so concurrent tests cannot collide.
+    pub fn new_with_profile_dir(dir: Option<std::path::PathBuf>) -> Self {
         let settings = Settings::load_or_default();
         let cap = settings.stats_history_len.max(10);
         Self {
+            profile_dir: Mutex::new(dir),
             settings: Mutex::new(settings),
             apps: Mutex::new(AppDb::new()),
             rules: Mutex::new(Vec::new()),
@@ -149,13 +158,20 @@ impl AppService {
         }
     }
 
+    fn profile_file(&self) -> std::path::PathBuf {
+        if let Some(dir) = self.profile_dir.lock().unwrap().clone() {
+            return dir.join("profile.json");
+        }
+        profile_path()
+    }
+
     /// Load builtin rules + saved profile on startup.
     pub fn bootstrap(&self) -> Result<()> {
         let builtin = include_str!("../../xwall-core/rules_builtin.json");
         let rules = xwall_core::rulefile::load_builtin_rules(builtin).map_err(ServiceError::Io)?;
         *self.rules.lock().unwrap() = rules;
         // Load profile if present.
-        let p = profile_path();
+        let p = self.profile_file();
         if p.exists() {
             if let Ok(prof) = Profile::load(&p) {
                 prof.merge_into(
@@ -443,7 +459,7 @@ impl AppService {
         let apps = self.apps.lock().unwrap();
         let rules = self.rules.lock().unwrap();
         let p = Profile::from_state(&apps, &rules);
-        let _ = p.save(&profile_path());
+        let _ = p.save(&self.profile_file());
     }
 
     pub fn save_settings(&self) -> Result<()> {
@@ -466,9 +482,6 @@ fn total_memory() -> u64 {
 /// Profile file location. `XWALL_PROFILE_DIR` overrides the base
 /// directory (used by tests to isolate concurrent runs).
 fn profile_path() -> std::path::PathBuf {
-    if let Ok(dir) = std::env::var("XWALL_PROFILE_DIR") {
-        return std::path::PathBuf::from(dir).join("profile.json");
-    }
     let base = dirs_home();
     base.join("XWall").join("profile.json")
 }
