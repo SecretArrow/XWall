@@ -163,6 +163,11 @@ impl AppDb {
         self.apps.remove(id)
     }
 
+    /// Keep only the entries matching `f`.
+    pub fn retain(&mut self, mut f: impl FnMut(&str, &mut AppEntry) -> bool) {
+        self.apps.retain(|k, v| f(k.as_str(), v));
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &AppEntry> {
         self.apps.values()
     }

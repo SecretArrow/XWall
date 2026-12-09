@@ -2,11 +2,38 @@
 
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Emitter, Manager};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Emitter, Manager, WindowEvent};
 use xwall_app::{AppService, ServiceError};
 
 /// Shared service state.
 pub struct AppState(pub Arc<AppService>);
+
+/// Live handles to tray menu items (updated when settings/firewall change).
+pub struct TrayState(pub std::sync::Mutex<Option<TrayItems>>);
+
+pub struct TrayItems {
+    firewall: MenuItem<tauri::Wry>,
+    autostart: CheckMenuItem<tauri::Wry>,
+}
+
+/// Refresh the tray menu labels from the current service state.
+fn update_tray(app: &tauri::AppHandle) {
+    let state = app.state::<TrayState>();
+    let Ok(guard) = state.0.lock() else { return };
+    let Some(items) = guard.as_ref() else { return };
+    let svc = app.state::<AppState>().0.clone();
+    let enabled = svc.install_state() != "disabled";
+    let _ = items.firewall.set_text(if enabled {
+        "Disable firewall"
+    } else {
+        "Enable firewall"
+    });
+    let _ = items
+        .autostart
+        .set_checked(svc.settings.lock().unwrap().autostart);
+}
 
 #[tauri::command]
 fn get_dashboard(
@@ -21,8 +48,15 @@ fn tick(state: tauri::State<'_, AppState>) -> Result<xwall_app::DashboardSnapsho
 }
 
 #[tauri::command]
-fn set_filtering(state: tauri::State<'_, AppState>, enabled: bool) -> Result<String, String> {
-    state.0.set_filtering(enabled).map_err(|e| e.to_string())
+fn set_filtering(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<String, String> {
+    let s = state.0.set_filtering(enabled).map_err(|e| e.to_string())?;
+    update_tray(&app);
+    let _ = app.emit("install_state_changed", &s);
+    Ok(s)
 }
 
 #[tauri::command]
@@ -51,11 +85,24 @@ fn get_settings(
 
 #[tauri::command]
 fn save_settings(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     settings: xwall_core::settings::Settings,
 ) -> Result<(), String> {
-    *state.0.settings.lock().unwrap() = settings;
-    state.0.save_settings().map_err(|e| e.to_string())
+    let svc = &state.0;
+    let old_autostart = svc.settings.lock().unwrap().autostart;
+    *svc.settings.lock().unwrap() = settings;
+    svc.save_settings().map_err(|e| e.to_string())?;
+    let new_autostart = svc.settings.lock().unwrap().autostart;
+    if new_autostart != old_autostart {
+        autostart::set(new_autostart).map_err(|e| e.to_string())?;
+        update_tray(&app);
+    }
+    // Reflect filter-affecting settings in the engine immediately.
+    if svc.install_state() != "disabled" {
+        svc.apply_all_filters().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -68,36 +115,173 @@ fn upsert_rule(
     state: tauri::State<'_, AppState>,
     rule: xwall_core::rules::Rule,
 ) -> Result<(), String> {
-    {
-        let mut rules = state.0.rules.lock().unwrap();
-        let (_, err) = xwall_core::rules::parse_rule_string(&rule.rule_remote);
-        let mut r = rule;
-        r.parse_error = err;
-        if let Some(existing) = rules.iter_mut().find(|x| x.name == r.name) {
-            *existing = r;
-        } else {
-            rules.push(r);
-        }
-    }
-    state.0.save_profile();
-    Ok(())
+    state.0.upsert_rule(rule).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn delete_rule(state: tauri::State<'_, AppState>, name: String) -> Result<(), String> {
-    let mut rules = state.0.rules.lock().unwrap();
-    rules.retain(|r| r.name != name);
-    drop(rules);
-    state.0.save_profile();
+    state.0.delete_rule(&name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_status(state: tauri::State<'_, AppState>) -> Result<xwall_app::ServiceStatus, String> {
+    Ok(state.0.status())
+}
+
+#[tauri::command]
+fn set_autostart(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    autostart::set(enabled).map_err(|e| e.to_string())?;
+    state.0.settings.lock().unwrap().autostart = enabled;
+    state.0.save_settings().map_err(|e| e.to_string())?;
+    update_tray(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn export_data(
+    state: tauri::State<'_, AppState>,
+    kind: String,
+    format: String,
+) -> Result<String, String> {
+    state.0.export(&kind, &format).map_err(|e| e.to_string())
+}
+
+/// Relaunch the app with an elevation prompt (fallback when the manifest
+/// was not honored, e.g. a manually started portable build).
+#[tauri::command]
+fn restart_elevated(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display()),
+            ])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("elevation restart is only supported on windows".into())
+    }
+}
+
+/// Windows autostart via the HKCU Run key (no service needed; the app's
+/// manifest makes the launched process elevate itself).
+#[cfg(windows)]
+pub mod autostart {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW, RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const VALUE: &str = "XWall";
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    pub fn set(enabled: bool) -> Result<(), String> {
+        unsafe {
+            let mut hkey = std::ptr::null_mut();
+            let hr = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide(RUN_KEY).as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if hr != 0 {
+                return Err(format!("RegCreateKeyExW hr=0x{hr:08x}"));
+            }
+            let result = if enabled {
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let val = format!("\"{}\"", exe.display());
+                let data: Vec<u16> = val.encode_utf16().chain([0]).collect();
+                RegSetValueExW(
+                    hkey,
+                    wide(VALUE).as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr() as *const u8,
+                    (data.len() * 2) as u32,
+                )
+            } else {
+                // ERROR_FILE_NOT_FOUND (2) simply means it was already off.
+                RegDeleteValueW(hkey, wide(VALUE).as_ptr())
+            };
+            RegCloseKey(hkey);
+            if result != 0 && !(result == 2 && !enabled) {
+                return Err(format!("registry write hr=0x{result:08x}"));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn is_set() -> bool {
+        unsafe {
+            let mut hkey = std::ptr::null_mut();
+            let hr = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide(RUN_KEY).as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if hr != 0 {
+                return false;
+            }
+            let mut buf = [0u16; 512];
+            let mut size = (buf.len() * 2) as u32;
+            let mut r#type = 0u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                wide(VALUE).as_ptr(),
+                std::ptr::null(),
+                &mut r#type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut size,
+            ) == 0;
+            RegCloseKey(hkey);
+            ok
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub mod autostart {
+    pub fn set(_enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn is_set() -> bool {
+        false
+    }
 }
 
 /// Emit tick events to the UI so it re-pulls snapshots.
 fn background_loop(app: tauri::AppHandle, state: Arc<AppService>) {
     std::thread::spawn(move || {
         let svc = state;
-        // Drive the service tick itself (connections/events/charts) and
-        // notify the UI.
         loop {
             let interval = svc.settings.lock().unwrap().stats_interval_ms.max(250);
             std::thread::sleep(Duration::from_millis(interval));
@@ -114,10 +298,14 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = app.get_webview_window("main").map(|w| w.set_focus());
+            let _ = app.get_webview_window("main").map(|w| {
+                w.show();
+                w.set_focus();
+            });
         }))
         .plugin(tauri_plugin_opener::init())
         .manage(AppState(service.clone()))
+        .manage(TrayState(std::sync::Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![
             get_dashboard,
             tick,
@@ -129,11 +317,118 @@ pub fn run() {
             get_rules,
             upsert_rule,
             delete_rule,
+            get_status,
+            set_autostart,
+            export_data,
+            restart_elevated,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+
+            // Start minimized leaves the app in the tray.
+            if service.settings.lock().unwrap().start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
+            // Tray: quick access to show / toggle / autostart / quit.
+            let show = MenuItem::with_id(app, "show", "Show XWall", true, None::<&str>)?;
+            let firewall = MenuItem::with_id(
+                app,
+                "toggle_firewall",
+                "Enable firewall",
+                true,
+                None::<&str>,
+            )?;
+            let autostart_item = CheckMenuItem::with_id(
+                app,
+                "autostart",
+                "Start with Windows",
+                true,
+                service.settings.lock().unwrap().autostart,
+                None::<&str>,
+            )?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show,
+                    &PredefinedMenuItem::separator(app)?,
+                    &firewall,
+                    &autostart_item,
+                    &PredefinedMenuItem::separator(app)?,
+                    &quit,
+                ],
+            )?;
+            let svc = service.clone();
+            let tray = TrayIconBuilder::with_id("main")
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("XWall")
+                .menu(&menu)
+                .show_menu_on_left_click(true)
+                .on_menu_event(move |app, event| {
+                    let state = app.state::<AppState>();
+                    let svc = state.0.clone();
+                    match event.id().as_ref() {
+                        "show" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                        "toggle_firewall" => {
+                            let enabled = svc.install_state() == "disabled";
+                            match svc.set_filtering(enabled) {
+                                Ok(_) => {
+                                    let _ = app.emit("install_state_changed", enabled);
+                                }
+                                Err(e) => {
+                                    let _ = app.emit("xwall://error", e.to_string());
+                                }
+                            }
+                            update_tray(app);
+                        }
+                        "autostart" => {
+                            let checked = svc.settings.lock().unwrap().autostart;
+                            let next = !checked;
+                            if let Err(e) = autostart::set(next) {
+                                let _ = app.emit("xwall://error", e);
+                            } else {
+                                svc.settings.lock().unwrap().autostart = next;
+                                let _ = svc.save_settings();
+                            }
+                            update_tray(app);
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    }
+                })
+                .build(app)?;
+            *app.state::<TrayState>().0.lock().unwrap() = Some(TrayItems {
+                firewall,
+                autostart: autostart_item,
+            });
+            let _ = tray;
+
             background_loop(handle, service.clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let close_to_tray = app
+                    .state::<AppState>()
+                    .0
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .close_to_tray;
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

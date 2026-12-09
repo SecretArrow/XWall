@@ -70,6 +70,15 @@ impl Profile {
             saved_at: chrono::Utc::now().timestamp(),
             apps: apps
                 .iter()
+                // Persist only user decisions (allowed/blocked/commented) so
+                // the profile does not grow with every transient process.
+                .filter(|a| {
+                    a.enabled
+                        || a.silent
+                        || a.undeletable
+                        || a.timer_until.is_some()
+                        || !a.comment.is_empty()
+                })
                 .map(|a| AppSnapshot {
                     id: a.id.clone(),
                     name: a.name.clone(),

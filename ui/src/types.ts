@@ -116,8 +116,19 @@ export interface Settings {
   start_minimized: boolean;
   autostart: boolean;
   close_to_tray: boolean;
+  firewall_on_start: boolean;
   theme: string;
   language: string;
   confirm_exit: boolean;
   update_check_enabled: boolean;
+}
+
+export interface AppStatus {
+  install_state: string;
+  filter_count: number;
+  elevated: boolean;
+  live_engine: boolean;
+  profile_path: string;
+  settings_path: string;
+  last_error: string;
 }

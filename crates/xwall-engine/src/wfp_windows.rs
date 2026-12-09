@@ -1,10 +1,13 @@
 //! Windows WFP engine binding (Windows-only) via windows-sys.
 //!
 //! Mirrors simplewall's `src/wfp.c` architecture:
-//! - one persistent engine/session,
+//! - one persistent engine/session (non-transactional for snappy applies),
 //! - provider + sublayer with fixed GUIDs and weight 0xFFFF,
-//! - per-app / per-rule filters on the weight ladder 0x08..0x0F,
-//! - every filter key tracked for precise teardown,
+//! - default-deny filters at the bottom of the weight ladder, loopback and
+//!   app permits above them, user rules on the 0x08..0x0F ladder,
+//! - every filter gets a unique key per layer and is tracked for teardown,
+//! - install() purges stale filters from a previous run (crash-safe),
+//! - uninstall() enumerates the whole sublayer so nothing can leak,
 //! - app-id blobs obtained with FwpmGetAppIdFromFileName0.
 
 #![allow(non_snake_case, non_upper_case_globals, clippy::upper_case_acronyms)]
@@ -12,16 +15,24 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteByKey0,
-    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmSubLayerAdd0,
-    FwpmSubLayerDeleteByKey0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_PROVIDER0, FWPM_SESSION0,
-    FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_VALUE0,
-    FWP_VALUE0_0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
+    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
+    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmProviderGetByKey0,
+    FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FWPM_ACTION0, FWPM_ACTION0_0,
+    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_INTERFACE_TYPE, FWPM_CONDITION_IP_LOCAL_ADDRESS,
+    FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
+    FWPM_SESSION0, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB,
+    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0,
+    FWP_V4_ADDR_AND_MASK, FWP_V6_ADDR_AND_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 
 /// Fixed object GUIDs for XWall (stable across versions; distinct from
@@ -39,6 +50,25 @@ pub mod guids {
 /// WFP error when the object already exists (ignorable on reinstall).
 pub const FWP_E_ALREADY_EXISTS: u32 = 0x8032_0009;
 
+/// FWP_CONDITION_VALUE data types we emit (subset of FWP_DATA_TYPE).
+mod fwp_type {
+    pub const UINT8: i32 = 1;
+    pub const UINT16: i32 = 2;
+    pub const UINT32: i32 = 3;
+    pub const BYTE_BLOB: i32 = 12;
+    pub const V4_ADDR_MASK: i32 = 0x100;
+    pub const V6_ADDR_AND_MASK: i32 = 0x101;
+    pub const RANGE: i32 = 0x102;
+}
+
+/// Compare two GUIDs by their 128-bit value (windows-sys GUID has no PartialEq).
+fn guid_eq(a: &windows_sys::core::GUID, b: &windows_sys::core::GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+/// IF_TYPE_SOFTWARE_LOOPBACK (RFC 1213 / IANAifType-MIB).
+const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
 /// Errors surfaced by the engine.
 #[derive(Debug)]
 pub struct WfpError(pub String);
@@ -51,12 +81,36 @@ impl std::fmt::Display for WfpError {
 
 impl std::error::Error for WfpError {}
 
+/// One match condition compiled into WFP filter conditions.
+enum Cond {
+    /// ALE app-id blob (the process executable).
+    AppBlob(Vec<u8>),
+    /// Remote IPv4 subnet/host (host-order addr + mask).
+    RemoteV4(u32, u32),
+    /// Remote IPv6 prefix (network-order bytes + prefix length).
+    RemoteV6([u8; 16], u8),
+    /// Local IPv4 subnet/host.
+    LocalV4(u32, u32),
+    /// Local IPv6 prefix.
+    LocalV6([u8; 16], u8),
+    /// Remote port range (inclusive).
+    RemotePort(u16, u16),
+    /// Local port range (inclusive).
+    LocalPort(u16, u16),
+    /// IP protocol number (0 = any, not emitted).
+    Protocol(u8),
+    /// Loopback interface only.
+    Loopback,
+}
+/// Kept as the canonical name used by the conditions builder.
+use FWP_V4_ADDR_AND_MASK as FWP_V4_ADDR_MASK;
+
 /// The WFP engine facade. All mutating calls serialize through internal locks.
 pub struct WfpEngine {
     engine: Mutex<Option<HANDLE>>,
     installed: AtomicBool,
     temporary: AtomicBool,
-    /// owner key → filter GUIDs we created (for teardown).
+    /// owner key → filter GUIDs we created (for incremental teardown).
     filter_guids: Mutex<HashMap<String, Vec<Uuid>>>,
 }
 
@@ -79,9 +133,25 @@ impl WfpEngine {
         }
     }
 
-    /// Open the engine and register provider + sublayer if absent.
+    /// Take a clone of the open engine handle (or None).
+    fn handle(&self) -> Result<Option<HANDLE>, WfpError> {
+        self.engine
+            .lock()
+            .map_err(|e| WfpError(e.to_string()))
+            .map(|g| *g)
+    }
+
+    /// Raw engine handle for subsystems that subscribe on the open session
+    /// (net-event watcher). None while the engine is not installed.
+    pub fn raw_handle(&self) -> Option<HANDLE> {
+        self.handle().ok().flatten()
+    }
+
+    /// Open the engine, purge stale filters from previous runs, register
+    /// provider + sublayer if absent.
     pub fn install(&self, temporary: bool) -> Result<(), WfpError> {
         let mut session: FWPM_SESSION0 = unsafe { mem::zeroed() };
+        session.flags = 0x1; // FWPM_SESSION_FLAG_NON_TXN
         session.txnWaitTimeoutInMSec = 9000;
         let mut engine: HANDLE = std::ptr::null_mut();
         let hr = unsafe {
@@ -95,6 +165,13 @@ impl WfpEngine {
         };
         if hr != 0 {
             return Err(WfpError(format!("FwpmEngineOpen0 {}", hr_str(hr))));
+        }
+
+        // Crash-safe start: wipe every filter left in our sublayer by an
+        // earlier run before re-adding anything.
+        if let Err(e) = unsafe { purge_sublayer_filters(engine) } {
+            unsafe { FwpmEngineClose0(engine) };
+            return Err(WfpError(e));
         }
 
         let mut name16: Vec<u16> = "XWall".encode_utf16().collect();
@@ -141,35 +218,59 @@ impl WfpEngine {
         Ok(())
     }
 
-    /// Remove all our filters, sublayer and provider; close the engine.
-    pub fn uninstall(&self) -> Result<(), WfpError> {
-        let engine = self
-            .engine
-            .lock()
-            .map_err(|e| WfpError(e.to_string()))?
-            .clone();
-        let Some(engine) = engine else {
-            self.installed.store(false, Ordering::SeqCst);
-            return Ok(());
-        };
-        let all: Vec<Uuid> = {
-            let mut map = self
-                .filter_guids
-                .lock()
-                .map_err(|e| WfpError(e.to_string()))?;
-            map.values().flatten().cloned().collect()
-        };
-        for u in &all {
-            let g = uuid_to_guid(u);
-            let _ = unsafe { FwpmFilterDeleteByKey0(engine, &g) };
+    /// Detect a persistent install left behind by an earlier run (e.g. the
+    /// machine rebooted without the app). Cheap: only does work while the
+    /// engine is not open.
+    pub fn refresh_install_state(&self) {
+        if self.installed.load(Ordering::SeqCst) {
+            return;
         }
+        unsafe {
+            let mut session: FWPM_SESSION0 = mem::zeroed();
+            session.flags = 0x1; // NON_TXN
+            session.txnWaitTimeoutInMSec = 9000;
+            let mut engine: HANDLE = std::ptr::null_mut();
+            if FwpmEngineOpen0(
+                std::ptr::null(),
+                10,
+                std::ptr::null(),
+                &session,
+                &mut engine,
+            ) != 0
+            {
+                return;
+            }
+            let mut prov: *mut FWPM_PROVIDER0 = std::ptr::null_mut();
+            let hr = FwpmProviderGetByKey0(engine, &guids::PROVIDER, &mut prov);
+            if hr == 0 {
+                self.installed.store(true, Ordering::SeqCst);
+            }
+            if !prov.is_null() {
+                FwpmFreeMemory0(&mut prov as *mut *mut FWPM_PROVIDER0 as *mut *mut c_void);
+            }
+            FwpmEngineClose0(engine);
+        }
+    }
+
+    /// Remove all our filters, sublayer and provider; close the engine.
+    /// The sublayer is fully enumerated so nothing can leak even when the
+    /// in-memory bookkeeping was lost (crash / reboot).
+    pub fn uninstall(&self) -> Result<(), WfpError> {
+        let engine = self.handle()?;
         self.filter_guids
             .lock()
             .map_err(|e| WfpError(e.to_string()))?
             .clear();
-        let _ = unsafe { FwpmSubLayerDeleteByKey0(engine, &guids::SUBLAYER) };
-        let _ = unsafe { FwpmProviderDeleteByKey0(engine, &guids::PROVIDER) };
-        unsafe { FwpmEngineClose0(engine) };
+        let Some(engine) = engine else {
+            self.installed.store(false, Ordering::SeqCst);
+            return Ok(());
+        };
+        unsafe {
+            let _ = purge_sublayer_filters(engine);
+            let _ = FwpmSubLayerDeleteByKey0(engine, &guids::SUBLAYER);
+            let _ = FwpmProviderDeleteByKey0(engine, &guids::PROVIDER);
+            FwpmEngineClose0(engine);
+        }
         self.installed.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -185,7 +286,9 @@ impl WfpEngine {
         }
     }
 
-    /// Add an app-level permit/block filter (owner = app id key).
+    /// Add an app-level permit/block filter (owner = app id key). The app
+    /// blob scopes the filter to that executable only. Blocks sit above
+    /// the rule ladder (user decision beats every global allow).
     pub fn add_app_filter(
         &self,
         owner: &str,
@@ -193,65 +296,191 @@ impl WfpEngine {
         allow: bool,
         app_blob: &[u8],
     ) -> Result<Uuid, WfpError> {
-        self.add_scoped_filter(
-            owner,
-            display,
-            allow,
-            xwall_core::rules::weights::APP,
-            Some(app_blob),
-        )
+        let engine = self.open()?;
+        let key = Uuid::new_v4();
+        let mut conds: Vec<Cond> = Vec::new();
+        if !app_blob.is_empty() {
+            conds.push(Cond::AppBlob(app_blob.to_vec()));
+        }
+        let weight = if allow {
+            xwall_core::rules::weights::APP
+        } else {
+            xwall_core::rules::weights::HIGHEST
+        };
+        for &(layer, _fam, _side) in LAYERS {
+            let g = uuid_to_guid(&key);
+            add_filter_one(engine, g, layer, display, allow, weight, &conds).map_err(WfpError)?;
+        }
+        self.track(owner, key);
+        Ok(key)
     }
 
-    /// Add a rule filter with an explicit weight; `app_blob` scopes it to one app.
+    /// Add filters for one rule string. Every parsed part becomes one
+    /// filter per applicable layer (parts are OR-ed, conditions inside a
+    /// part are AND-ed). Returns how many filters were added.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_rule_filter(
         &self,
         owner: &str,
         display: &str,
+        rule_remote: &str,
+        rule_local: &str,
+        direction: xwall_core::rules::Direction,
+        address_family: xwall_core::rules::AddressFamily,
+        protocol: u8,
         allow: bool,
         weight: u8,
         app_blob: Option<&[u8]>,
-    ) -> Result<Uuid, WfpError> {
-        self.add_scoped_filter(owner, display, allow, weight, app_blob)
+    ) -> Result<usize, WfpError> {
+        let (remote_parts, err) = xwall_core::rules::parse_rule_string(rule_remote);
+        if let Some(e) = err {
+            return Err(WfpError(format!("rule remote: {e}")));
+        }
+        let (local_parts, err) = xwall_core::rules::parse_rule_string(rule_local);
+        if let Some(e) = err {
+            return Err(WfpError(format!("rule local: {e}")));
+        }
+        if remote_parts.is_empty() && local_parts.is_empty() {
+            return Err(WfpError("rule has no matchers".into()));
+        }
+
+        let engine = self.open()?;
+        let mut added = 0usize;
+        for &(layer, fam, side) in LAYERS {
+            if !direction_allows(direction, side) || !family_allows(address_family, fam) {
+                continue;
+            }
+            for p in &remote_parts {
+                let mut conds: Vec<Cond> = Vec::new();
+                if !part_fits(&p.address, fam) {
+                    continue;
+                }
+                push_addr_conds(&p.address, false, &mut conds);
+                if let Some(ports) = &p.ports {
+                    conds.push(Cond::RemotePort(ports.start, ports.end));
+                }
+                if protocol != 0 {
+                    conds.push(Cond::Protocol(protocol));
+                }
+                if let Some(b) = app_blob {
+                    conds.push(Cond::AppBlob(b.to_vec()));
+                }
+                if conds.is_empty() {
+                    continue; // never add a condition-free filter
+                }
+                let g = uuid_to_guid(&Uuid::new_v4());
+                add_filter_one(engine, g, layer, display, allow, weight, &conds)
+                    .map_err(WfpError)?;
+                added += 1;
+            }
+            for p in &local_parts {
+                let mut conds: Vec<Cond> = Vec::new();
+                if !part_fits(&p.address, fam) {
+                    continue;
+                }
+                push_addr_conds(&p.address, true, &mut conds);
+                if let Some(ports) = &p.ports {
+                    conds.push(Cond::LocalPort(ports.start, ports.end));
+                }
+                if protocol != 0 {
+                    conds.push(Cond::Protocol(protocol));
+                }
+                if let Some(b) = app_blob {
+                    conds.push(Cond::AppBlob(b.to_vec()));
+                }
+                if conds.is_empty() {
+                    continue;
+                }
+                let g = uuid_to_guid(&Uuid::new_v4());
+                add_filter_one(engine, g, layer, display, allow, weight, &conds)
+                    .map_err(WfpError)?;
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.track(owner, Uuid::new_v4());
+        }
+        Ok(added)
     }
 
-    fn add_scoped_filter(
+    /// Default-deny: BLOCK filters at the bottom of the ladder for the
+    /// chosen directions. Returns how many filters were added.
+    pub fn add_default_deny(
         &self,
         owner: &str,
         display: &str,
-        allow: bool,
-        weight: u8,
-        app_blob: Option<&[u8]>,
-    ) -> Result<Uuid, WfpError> {
-        let engine = self
-            .engine
-            .lock()
-            .map_err(|e| WfpError(e.to_string()))?
-            .clone();
-        let Some(engine) = engine else {
-            return Err(WfpError("engine not open".into()));
-        };
-        let key = Uuid::new_v4();
-        add_filter_on_layers(engine, uuid_to_guid(&key), display, allow, weight, app_blob)
+        block_outbound: bool,
+        block_inbound: bool,
+    ) -> Result<usize, WfpError> {
+        let engine = self.open()?;
+        let mut added = 0usize;
+        for &(layer, _fam, side) in LAYERS {
+            let want = match side {
+                Side::Outbound => block_outbound,
+                Side::Inbound => block_inbound,
+            };
+            if !want {
+                continue;
+            }
+            let g = uuid_to_guid(&Uuid::new_v4());
+            add_filter_one(
+                engine,
+                g,
+                layer,
+                display,
+                false,
+                xwall_core::rules::weights::LOWEST,
+                &[],
+            )
             .map_err(WfpError)?;
-        self.filter_guids
-            .lock()
-            .map_err(|e| WfpError(e.to_string()))?
-            .entry(owner.to_string())
-            .or_default()
-            .push(key);
-        Ok(key)
+            added += 1;
+        }
+        if added > 0 {
+            self.track(owner, Uuid::new_v4());
+        }
+        Ok(added)
+    }
+
+    /// Permit loopback traffic on every layer (top priority).
+    pub fn add_loopback_permit(&self, owner: &str, display: &str) -> Result<usize, WfpError> {
+        let engine = self.open()?;
+        let mut added = 0usize;
+        for &(layer, _fam, _side) in LAYERS {
+            let g = uuid_to_guid(&Uuid::new_v4());
+            add_filter_one(
+                engine,
+                g,
+                layer,
+                display,
+                true,
+                xwall_core::rules::weights::IMPORTANT,
+                &[Cond::Loopback],
+            )
+            .map_err(WfpError)?;
+            added += 1;
+        }
+        if added > 0 {
+            self.track(owner, Uuid::new_v4());
+        }
+        Ok(added)
+    }
+
+    fn open(&self) -> Result<HANDLE, WfpError> {
+        match self.handle()? {
+            Some(h) => Ok(h),
+            None => Err(WfpError("engine not open".into())),
+        }
+    }
+
+    fn track(&self, owner: &str, key: Uuid) {
+        if let Ok(mut map) = self.filter_guids.lock() {
+            map.entry(owner.to_string()).or_default().push(key);
+        }
     }
 
     /// Remove all filters belonging to one owner; returns how many were removed.
     pub fn remove_owner_filters(&self, owner: &str) -> Result<usize, WfpError> {
-        let engine = self
-            .engine
-            .lock()
-            .map_err(|e| WfpError(e.to_string()))?
-            .clone();
-        let Some(engine) = engine else {
-            return Ok(0);
-        };
+        let engine = self.open()?;
         let guids = self
             .filter_guids
             .lock()
@@ -263,6 +492,17 @@ impl WfpEngine {
             let _ = unsafe { FwpmFilterDeleteByKey0(engine, &gg) };
         }
         Ok(guids.len())
+    }
+
+    /// Wipe every filter in our sublayer and reset bookkeeping.
+    pub fn reset_filters(&self) -> Result<(), WfpError> {
+        let engine = self.open()?;
+        unsafe { purge_sublayer_filters(engine) }.map_err(WfpError)?;
+        self.filter_guids
+            .lock()
+            .map_err(|e| WfpError(e.to_string()))?
+            .clear();
+        Ok(())
     }
 
     /// Total installed filters (diagnostics).
@@ -294,6 +534,17 @@ impl WfpEngine {
         }
         Ok(out)
     }
+
+    /// Canonicalize an app id: NT paths from WFP events
+    /// (`\device\harddiskvolume3\...`) are mapped to DOS paths and
+    /// lowercased so they match the app database keys.
+    pub fn canonical_app_id(&self, raw: &str) -> String {
+        let lower = raw.trim_end_matches('\0').to_lowercase();
+        if !lower.starts_with("\\device\\") {
+            return lower;
+        }
+        nt_to_dos(&lower)
+    }
 }
 
 impl Drop for WfpEngine {
@@ -306,36 +557,179 @@ impl Drop for WfpEngine {
     }
 }
 
+impl Default for WfpEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// (layer GUID, family, side) for the four ALE layers we filter on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Outbound,
+    Inbound,
+}
+
+const LAYERS: &[(windows_sys::core::GUID, &'static str, Side)] = &[
+    (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "v4", Side::Outbound),
+    (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "v6", Side::Outbound),
+    (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "v4", Side::Inbound),
+    (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "v6", Side::Inbound),
+];
+
+fn direction_allows(d: xwall_core::rules::Direction, side: Side) -> bool {
+    match d {
+        xwall_core::rules::Direction::Outbound => side == Side::Outbound,
+        xwall_core::rules::Direction::Inbound => side == Side::Inbound,
+        xwall_core::rules::Direction::Any => true,
+    }
+}
+
+fn family_allows(f: xwall_core::rules::AddressFamily, fam: &str) -> bool {
+    match f {
+        xwall_core::rules::AddressFamily::V4 => fam == "v4",
+        xwall_core::rules::AddressFamily::V6 => fam == "v6",
+        xwall_core::rules::AddressFamily::Any => true,
+    }
+}
+
+/// Does the part's address matcher apply on a layer of family `fam`?
+/// Parts without an address matcher (ports only) fit every family.
+fn part_fits(address: &Option<xwall_core::rules::AddressMatcher>, fam: &str) -> bool {
+    match address {
+        None => true,
+        Some(m) => match m {
+            xwall_core::rules::AddressMatcher::Exact(IpAddr::V4(_))
+            | xwall_core::rules::AddressMatcher::Range(IpAddr::V4(_), _)
+            | xwall_core::rules::AddressMatcher::Range(_, IpAddr::V4(_))
+            | xwall_core::rules::AddressMatcher::Cidr(IpAddr::V4(_), _) => fam == "v4",
+            _ => fam == "v6",
+        },
+    }
+}
+
+/// Compile the address matcher into conditions (`local` selects the local
+/// address field instead of remote).
+fn push_addr_conds(
+    address: &Option<xwall_core::rules::AddressMatcher>,
+    local: bool,
+    out: &mut Vec<Cond>,
+) {
+    let Some(m) = address else { return };
+    let c = match m {
+        xwall_core::rules::AddressMatcher::Exact(IpAddr::V4(a)) => {
+            Cond::RemoteV4(u32::from(*a), u32::MAX)
+        }
+        xwall_core::rules::AddressMatcher::Range(IpAddr::V4(lo), IpAddr::V4(hi)) => {
+            // Express the range as a covering mask on the network address.
+            let (net, bits) = covering_prefix(u32::from(*lo), u32::from(*hi));
+            Cond::RemoteV4(net, prefix_to_v4_mask(bits))
+        }
+        xwall_core::rules::AddressMatcher::Cidr(IpAddr::V4(n), bits) => {
+            Cond::RemoteV4(v4_network(u32::from(*n), *bits), prefix_to_v4_mask(*bits))
+        }
+        xwall_core::rules::AddressMatcher::Exact(IpAddr::V6(a)) => Cond::RemoteV6(octets(a), 128),
+        xwall_core::rules::AddressMatcher::Range(IpAddr::V6(lo), IpAddr::V6(hi)) => {
+            let (net, bits) = covering_prefix_v6(octets(lo), octets(hi));
+            Cond::RemoteV6(net, bits)
+        }
+        xwall_core::rules::AddressMatcher::Cidr(IpAddr::V6(n), bits) => {
+            Cond::RemoteV6(v6_network(octets(n), *bits), *bits)
+        }
+        _ => return,
+    };
+    out.push(if local { mirror_local(c) } else { c });
+}
+
+fn mirror_local(c: Cond) -> Cond {
+    match c {
+        Cond::RemoteV4(a, m) => Cond::LocalV4(a, m),
+        Cond::RemoteV6(a, p) => Cond::LocalV6(a, p),
+        other => other,
+    }
+}
+
+fn octets(a: &std::net::Ipv6Addr) -> [u8; 16] {
+    a.octets()
+}
+
+fn v4_network(addr: u32, bits: u8) -> u32 {
+    if bits == 0 {
+        0
+    } else if bits >= 32 {
+        addr
+    } else {
+        addr & (u32::MAX << (32 - bits as u32))
+    }
+}
+
+fn prefix_to_v4_mask(bits: u8) -> u32 {
+    if bits == 0 {
+        0
+    } else if bits >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - bits as u32)
+    }
+}
+
+/// Smallest covering prefix for an inclusive v4 range.
+fn covering_prefix(lo: u32, hi: u32) -> (u32, u8) {
+    if lo == hi {
+        return (lo, 32);
+    }
+    let diff = hi - lo;
+    let bits = 32 - diff.next_power_of_two().trailing_zeros().min(32) as u8;
+    let bits = bits.max(1);
+    let mask = prefix_to_v4_mask(bits);
+    (lo & mask, bits)
+}
+
+/// Smallest covering prefix for an inclusive v6 range (per byte, simple).
+fn covering_prefix_v6(lo: [u8; 16], hi: [u8; 16]) -> ([u8; 16], u8) {
+    let mut net = [0u8; 16];
+    let mut prefix = 0u8;
+    for i in 0..16 {
+        if lo[i] == hi[i] {
+            net[i] = lo[i];
+            prefix += 8;
+        } else {
+            // First differing byte: emit a /8 byte prefix on that byte.
+            net[i] = lo[i];
+            prefix += 8;
+            break;
+        }
+    }
+    (net, prefix.min(128))
+}
+
+fn v6_network(addr: [u8; 16], bits: u8) -> [u8; 16] {
+    let mut net = [0u8; 16];
+    let full = (bits / 8) as usize;
+    for i in 0..full.min(16) {
+        net[i] = addr[i];
+    }
+    if full < 16 && bits % 8 != 0 {
+        let mask = 0xFFu8 << (8 - (bits % 8));
+        net[full] = addr[full] & mask;
+    }
+    net
+}
+
 fn uuid_to_guid(u: &Uuid) -> windows_sys::core::GUID {
     windows_sys::core::GUID::from_u128(u.as_u128())
 }
 
-use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmFreeMemory0, FWP_BYTE_BLOB,
-};
-
-/// Add one filter on both ALE connect layers (v4 + v6), app-scoped when a
-/// blob is given, with the given weight and action.
-fn add_filter_on_layers(
+/// Add one filter on one layer with the compiled conditions.
+fn add_filter_one(
     engine: HANDLE,
     key: windows_sys::core::GUID,
+    layer: windows_sys::core::GUID,
     display: &str,
     allow: bool,
     weight: u8,
-    app_blob: Option<&[u8]>,
+    conds: &[Cond],
 ) -> Result<(), String> {
-    use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-        FWPM_CONDITION_ALE_APP_ID, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-        FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-        FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWP_ACTION_PERMIT, FWP_MATCH_EQUAL,
-    };
-    let layers = [
-        (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "outbound"),
-        (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "outbound"),
-        (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "inbound"),
-        (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "inbound"),
-    ];
     let action = if allow {
         FWP_ACTION_PERMIT
     } else {
@@ -347,73 +741,280 @@ fn add_filter_on_layers(
     let mut name16: Vec<u16> = "XWall".encode_utf16().collect();
     name16.push(0);
 
-    // Keep the blob alive across the FwpmFilterAdd0 calls.
-    let mut blob_holder: Vec<u8> = Vec::new();
-    let mut condition_storage: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
-    let mut blob_struct: FWP_BYTE_BLOB = unsafe { mem::zeroed() };
-    if let Some(b) = app_blob {
-        blob_holder = b.to_vec();
-        blob_struct.size = blob_holder.len() as u32;
-        // NOTE: cast to keep the pointer stable while `holder` is alive.
-        blob_struct.data = blob_holder.as_mut_ptr();
-        condition_storage.push(FWPM_FILTER_CONDITION0 {
-            fieldKey: FWPM_CONDITION_ALE_APP_ID,
-            matchType: FWP_MATCH_EQUAL,
-            conditionValue: FWP_CONDITION_VALUE0 {
-                r#type: 12, // FWP_BYTE_BLOB_TYPE
-                Anonymous: FWP_CONDITION_VALUE0_0 {
-                    byteBlob: &blob_struct as *const _ as *mut FWP_BYTE_BLOB,
+    // Backing storage for every condition value; all pointers are taken
+    // after the vectors are fully built and freed at scope exit.
+    let mut blob_holder: Option<Vec<u8>> = None;
+    let mut blob_struct: Option<FWP_BYTE_BLOB> = None;
+    let mut v4_masks: Vec<FWP_V4_ADDR_MASK> = Vec::new();
+    let mut v6_masks: Vec<FWP_V6_ADDR_AND_MASK> = Vec::new();
+    let mut ranges: Vec<FWP_RANGE0> = Vec::new();
+
+    let mut built: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(conds.len());
+    for c in conds {
+        let (field, match_type, value) = match c {
+            Cond::AppBlob(b) => {
+                blob_holder = Some(b.clone());
+                let data = blob_holder.as_ref().unwrap();
+                blob_struct = Some(FWP_BYTE_BLOB {
+                    size: data.len() as u32,
+                    data: data.as_ptr() as *mut u8,
+                });
+                (
+                    FWPM_CONDITION_ALE_APP_ID,
+                    FWP_MATCH_EQUAL,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: fwp_type::BYTE_BLOB,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            byteBlob: blob_struct.as_ref().unwrap() as *const _
+                                as *mut FWP_BYTE_BLOB,
+                        },
+                    },
+                )
+            }
+            Cond::RemoteV4(addr, mask) => {
+                v4_masks.push(FWP_V4_ADDR_MASK {
+                    addr: *addr,
+                    mask: *mask,
+                });
+                (
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: fwp_type::V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: v4_masks.last().unwrap() as *const _
+                                as *mut FWP_V4_ADDR_MASK,
+                        },
+                    },
+                )
+            }
+            Cond::RemoteV6(addr, prefix) => {
+                v6_masks.push(FWP_V6_ADDR_AND_MASK {
+                    addr: *addr,
+                    prefixLength: *prefix,
+                });
+                (
+                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: fwp_type::V6_ADDR_AND_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: v6_masks.last().unwrap() as *const _
+                                as *mut FWP_V6_ADDR_AND_MASK,
+                        },
+                    },
+                )
+            }
+            Cond::LocalV4(addr, mask) => {
+                v4_masks.push(FWP_V4_ADDR_MASK {
+                    addr: *addr,
+                    mask: *mask,
+                });
+                (
+                    FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: fwp_type::V4_ADDR_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: v4_masks.last().unwrap() as *const _
+                                as *mut FWP_V4_ADDR_MASK,
+                        },
+                    },
+                )
+            }
+            Cond::LocalV6(addr, prefix) => {
+                v6_masks.push(FWP_V6_ADDR_AND_MASK {
+                    addr: *addr,
+                    prefixLength: *prefix,
+                });
+                (
+                    FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                    FWP_MATCH_EQUAL,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: fwp_type::V6_ADDR_AND_MASK,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: v6_masks.last().unwrap() as *const _
+                                as *mut FWP_V6_ADDR_AND_MASK,
+                        },
+                    },
+                )
+            }
+            Cond::RemotePort(lo, hi) => {
+                ranges.push(range_value(*lo, *hi));
+                (
+                    FWPM_CONDITION_IP_REMOTE_PORT,
+                    FWP_MATCH_RANGE,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: fwp_type::RANGE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            rangeValue: ranges.last().unwrap() as *const _ as *mut FWP_RANGE0,
+                        },
+                    },
+                )
+            }
+            Cond::LocalPort(lo, hi) => {
+                ranges.push(range_value(*lo, *hi));
+                (
+                    FWPM_CONDITION_IP_LOCAL_PORT,
+                    FWP_MATCH_RANGE,
+                    FWP_CONDITION_VALUE0 {
+                        r#type: fwp_type::RANGE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            rangeValue: ranges.last().unwrap() as *const _ as *mut FWP_RANGE0,
+                        },
+                    },
+                )
+            }
+            Cond::Protocol(p) => (
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: fwp_type::UINT8,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: *p },
                 },
-            },
+            ),
+            Cond::Loopback => (
+                FWPM_CONDITION_INTERFACE_TYPE,
+                FWP_MATCH_EQUAL,
+                FWP_CONDITION_VALUE0 {
+                    r#type: fwp_type::UINT32,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        uint32: IF_TYPE_SOFTWARE_LOOPBACK,
+                    },
+                },
+            ),
+        };
+        built.push(FWPM_FILTER_CONDITION0 {
+            fieldKey: field,
+            matchType: match_type,
+            conditionValue: value,
         });
     }
-    let (cond_ptr, cond_len) = if condition_storage.is_empty() {
-        (std::ptr::null_mut(), 0u32)
-    } else {
-        (
-            condition_storage.as_mut_ptr(),
-            condition_storage.len() as u32,
-        )
-    };
 
-    let mut last_err = String::new();
-    for (layer, _side) in layers {
-        let mut f: FWPM_FILTER0 = unsafe { mem::zeroed() };
-        f.filterKey = key;
-        f.displayData = FWPM_DISPLAY_DATA0 {
-            name: name16.as_mut_ptr(),
-            description: desc16.as_mut_ptr(),
-        };
-        f.flags = FWPM_FILTER_FLAG_PERSISTENT;
-        f.layerKey = layer;
-        f.subLayerKey = guids::SUBLAYER;
-        f.weight = FWP_VALUE0 {
-            r#type: 1, // FWP_UINT8
-            Anonymous: FWP_VALUE0_0 { uint8: weight },
-        };
-        f.numFilterConditions = cond_len;
-        f.filterCondition = cond_ptr;
-        f.action = FWPM_ACTION0 {
-            r#type: action,
-            Anonymous: FWPM_ACTION0_0 {
-                filterType: windows_sys::core::GUID::from_u128(0),
-            },
-        };
-        let mut id: u64 = 0;
-        let hr = unsafe { FwpmFilterAdd0(engine, &f, std::ptr::null_mut(), &mut id) };
-        if hr != 0 {
-            last_err = format!("FwpmFilterAdd0 {}", hr_str(hr));
-        }
-    }
-    if last_err.is_empty() {
-        Ok(())
+    let mut f: FWPM_FILTER0 = unsafe { mem::zeroed() };
+    f.filterKey = key;
+    f.displayData.name = name16.as_mut_ptr();
+    f.displayData.description = desc16.as_mut_ptr();
+    f.flags = 1; // FWPM_FILTER_FLAG_PERSISTENT
+    f.layerKey = layer;
+    f.subLayerKey = guids::SUBLAYER;
+    f.weight = FWP_VALUE0 {
+        r#type: fwp_type::UINT8,
+        Anonymous: FWP_VALUE0_0 { uint8: weight },
+    };
+    f.numFilterConditions = built.len() as u32;
+    f.filterCondition = if built.is_empty() {
+        std::ptr::null_mut()
     } else {
-        Err(last_err)
+        built.as_mut_ptr()
+    };
+    f.action = FWPM_ACTION0 {
+        r#type: action,
+        Anonymous: FWPM_ACTION0_0 {
+            filterType: windows_sys::core::GUID::from_u128(0),
+        },
+    };
+    let mut id: u64 = 0;
+    let hr = unsafe { FwpmFilterAdd0(engine, &f, std::ptr::null_mut(), &mut id) };
+    if hr != 0 {
+        return Err(format!("FwpmFilterAdd0 {}", hr_str(hr)));
+    }
+    Ok(())
+}
+
+fn range_value(lo: u16, hi: u16) -> FWP_RANGE0 {
+    FWP_RANGE0 {
+        valueLow: FWP_VALUE0 {
+            r#type: fwp_type::UINT16,
+            Anonymous: FWP_VALUE0_0 { uint16: lo },
+        },
+        valueHigh: FWP_VALUE0 {
+            r#type: fwp_type::UINT16,
+            Anonymous: FWP_VALUE0_0 { uint16: hi },
+        },
     }
 }
 
-impl Default for WfpEngine {
-    fn default() -> Self {
-        Self::new()
+/// Delete every filter in the XWall sublayer (crash-safe teardown).
+/// The WFP enum template cannot filter by sublayer, so we enumerate all
+/// filters and match the sublayer key in code.
+unsafe fn purge_sublayer_filters(engine: HANDLE) -> Result<(), String> {
+    let mut handle = std::ptr::null_mut();
+    let hr = FwpmFilterCreateEnumHandle0(engine, std::ptr::null(), &mut handle);
+    if hr != 0 {
+        return Err(format!("FwpmFilterCreateEnumHandle0 {}", hr_str(hr)));
     }
+    loop {
+        let mut filters: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
+        let mut returned: u32 = 0;
+        let hr = FwpmFilterEnum0(engine, handle, 256, &mut filters, &mut returned);
+        if hr != 0 || filters.is_null() || returned == 0 {
+            if hr != 0 {
+                FwpmFilterDestroyEnumHandle0(engine, handle);
+                return Err(format!("FwpmFilterEnum0 {}", hr_str(hr)));
+            }
+            break;
+        }
+        for i in 0..returned as usize {
+            let f = *filters.add(i);
+            if guid_eq(&(*f).subLayerKey, &guids::SUBLAYER) {
+                let _ = FwpmFilterDeleteByKey0(engine, &(*f).filterKey);
+            }
+        }
+        FwpmFreeMemory0(&mut filters as *mut *mut *mut FWPM_FILTER0 as *mut *mut c_void);
+        if returned < 256 {
+            break;
+        }
+    }
+    FwpmFilterDestroyEnumHandle0(engine, handle);
+    Ok(())
+}
+
+/// Map `\device\harddiskvolumeN\...` to a DOS path using QueryDosDeviceW.
+fn nt_to_dos(nt: &str) -> String {
+    use windows_sys::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
+    const BUF: usize = 1024;
+    let mut drives = [0u16; BUF];
+    let n = unsafe { GetLogicalDriveStringsW(BUF as u32, drives.as_mut_ptr()) } as usize;
+    if n == 0 || n > BUF {
+        return nt.to_string();
+    }
+    // drives is a NUL-separated list: "C:\\\0D:\\\0..."
+    let mut start = 0usize;
+    while start < n && drives[start] != 0 {
+        let end = drives[start..n].iter().position(|&c| c == 0).unwrap_or(n);
+        let drive = &drives[start..end];
+        start = end + 1;
+        if drive.is_empty() {
+            continue;
+        }
+        // Query the NT prefix of the drive (e.g. "C:\" -> "\Device\HarddiskVolume3").
+        let mut target = drive.to_vec();
+        if target.last() == Some(&0) {
+            target.pop();
+        }
+        let mut nt_prefix = [0u16; BUF];
+        let m = unsafe { QueryDosDeviceW(target.as_ptr(), nt_prefix.as_mut_ptr(), BUF as u32) }
+            as usize;
+        if m == 0 {
+            continue;
+        }
+        let nt_path: String = nt_prefix[..m]
+            .split(|&c| c == 0)
+            .next()
+            .unwrap_or(&[])
+            .iter()
+            .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+            .collect::<String>()
+            .to_lowercase();
+        if nt.starts_with(&nt_path) {
+            let rest = &nt[nt_path.len()..];
+            let letter: String = drive
+                .iter()
+                .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+                .collect();
+            return format!("{}{}", letter.trim_end_matches('\\'), rest);
+        }
+    }
+    nt.to_string()
 }

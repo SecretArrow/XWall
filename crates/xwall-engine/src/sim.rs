@@ -4,7 +4,8 @@
 //! downstream logic (Tauri commands, e2e tests) is exercised on Linux.
 //! The simulator models:
 //! - install/uninstall state and the provider/sublayer presence,
-//! - per-app and per-rule filters with the weight ladder,
+//! - default-deny, loopback, per-app and per-rule filters on the weight
+//!   ladder (rule strings are parsed exactly like on Windows),
 //! - connection table with scripted traffic and traffic decisions,
 //! - net-event stream with scripted allow/block decisions.
 
@@ -23,6 +24,20 @@ impl std::fmt::Display for WfpError {
         write!(f, "wfp: {}", self.0)
     }
 }
+
+impl std::error::Error for WfpError {}
+
+/// Errors from the net-event watcher (parity with the Windows binding).
+#[derive(Debug)]
+pub struct WatchError(pub String);
+
+impl std::fmt::Display for WatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "netevents: {}", self.0)
+    }
+}
+
+impl std::error::Error for WatchError {}
 
 /// WfpEngine simulator: tracks installed filters by owner key.
 pub struct WfpEngine {
@@ -54,6 +69,9 @@ impl WfpEngine {
         Ok(())
     }
 
+    /// Windows-parity hook: nothing persistent exists on this platform.
+    pub fn refresh_install_state(&self) {}
+
     pub fn uninstall(&self) -> Result<(), WfpError> {
         self.filters
             .lock()
@@ -73,9 +91,9 @@ impl WfpEngine {
         }
     }
 
-    /// Add an app filter (allow or block) at the app weight.
-    /// `app_blob` is accepted for signature parity with the Windows
-    /// engine; the simulator ignores it.
+    /// Add an app filter (allow or block); blocks sit above the rule
+    /// ladder for parity with the Windows engine. `app_blob` is accepted
+    /// for signature parity; the simulator ignores it.
     pub fn add_app_filter(
         &self,
         owner: &str,
@@ -83,19 +101,81 @@ impl WfpEngine {
         allow: bool,
         _app_blob: &[u8],
     ) -> Result<uuid::Uuid, WfpError> {
-        self.add_filter(owner, display, allow, weights::APP)
+        let weight = if allow {
+            weights::APP
+        } else {
+            weights::HIGHEST
+        };
+        self.add_filter(owner, display, allow, weight)
     }
 
-    /// Add a rule filter with an explicit weight.
+    /// Add filters for one rule string (one simulated filter per parsed
+    /// part, matching the Windows per-part-per-layer model).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_rule_filter(
         &self,
         owner: &str,
         display: &str,
+        rule_remote: &str,
+        rule_local: &str,
+        _direction: xwall_core::rules::Direction,
+        _address_family: xwall_core::rules::AddressFamily,
+        _protocol: u8,
         allow: bool,
         weight: u8,
         _app_blob: Option<&[u8]>,
-    ) -> Result<uuid::Uuid, WfpError> {
-        self.add_filter(owner, display, allow, weight)
+    ) -> Result<usize, WfpError> {
+        let (remote_parts, err) = xwall_core::rules::parse_rule_string(rule_remote);
+        if let Some(e) = err {
+            return Err(WfpError(format!("rule remote: {e}")));
+        }
+        let (local_parts, err) = xwall_core::rules::parse_rule_string(rule_local);
+        if let Some(e) = err {
+            return Err(WfpError(format!("rule local: {e}")));
+        }
+        let parts = remote_parts.len() + local_parts.len();
+        if parts == 0 {
+            return Err(WfpError("rule has no matchers".into()));
+        }
+        let mut map = self.filters.lock().map_err(|e| WfpError(e.to_string()))?;
+        let entry = map.entry(owner.to_string()).or_default();
+        for _ in 0..parts {
+            entry.push(uuid::Uuid::new_v4());
+        }
+        let _ = (display, allow, weight);
+        Ok(parts)
+    }
+
+    /// Default-deny: two simulated filters per chosen direction.
+    pub fn add_default_deny(
+        &self,
+        owner: &str,
+        display: &str,
+        block_outbound: bool,
+        block_inbound: bool,
+    ) -> Result<usize, WfpError> {
+        let n = (block_outbound as usize + block_inbound as usize) * 2;
+        for _ in 0..n {
+            self.add_filter(owner, display, false, weights::LOWEST)?;
+        }
+        Ok(n)
+    }
+
+    /// Loopback permit: four simulated filters (one per layer).
+    pub fn add_loopback_permit(&self, owner: &str, display: &str) -> Result<usize, WfpError> {
+        for _ in 0..4 {
+            self.add_filter(owner, display, true, weights::IMPORTANT)?;
+        }
+        Ok(4)
+    }
+
+    /// Wipe all simulated filters (parity with the Windows sublayer purge).
+    pub fn reset_filters(&self) -> Result<(), WfpError> {
+        self.filters
+            .lock()
+            .map_err(|e| WfpError(e.to_string()))?
+            .clear();
+        Ok(())
     }
 
     /// Remove all filters belonging to one owner (app id / rule name).
@@ -125,6 +205,16 @@ impl WfpEngine {
             .or_default()
             .push((guid, display.to_string(), allow, weight).0);
         Ok(guid)
+    }
+
+    /// Canonicalize an app id (identity on this platform).
+    pub fn canonical_app_id(&self, raw: &str) -> String {
+        raw.trim_end_matches('\0').to_lowercase()
+    }
+
+    /// App-id blob (parity with the Windows FwpmGetAppIdFromFileName0).
+    pub fn app_id_blob(path: &str) -> Result<Vec<u8>, WfpError> {
+        Ok(path.as_bytes().to_vec())
     }
 }
 
@@ -156,6 +246,36 @@ impl ConnectionTable {
     pub fn seed(&mut self, rows: Vec<ConnectionInfo>, deltas: Vec<(u64, u64)>) {
         self.script = deltas;
         *self.rows.lock().unwrap() = rows;
+    }
+
+    /// Seed demo traffic once when empty (used by dev/CI dashboards).
+    pub fn seed_demo_if_empty(&mut self) -> bool {
+        if self.tick_n > 0 || !self.rows.lock().unwrap().is_empty() {
+            return false;
+        }
+        let mk = |pid: u32, port: u16, din: u64, dout: u64| {
+            let row = ConnectionInfo {
+                local_addr: "127.0.0.1".parse().unwrap(),
+                local_port: (44000 + pid) as u16,
+                remote_addr: "93.184.216.34".parse().unwrap(),
+                remote_port: port,
+                proto: Proto::Tcp,
+                state: xwall_core::net::ConnState::Established,
+                pid,
+                app_id: format!("demo_app_{pid}"),
+                bytes_in: 0,
+                bytes_out: 0,
+                rate_in: 0.0,
+                rate_out: 0.0,
+                first_seen: 0,
+            };
+            (row, (din, dout))
+        };
+        let (r1, d1) = mk(101, 443, 24_000, 4_000);
+        let (r2, d2) = mk(102, 53, 600, 120);
+        let (r3, d3) = mk(103, 80, 3_000, 900);
+        self.seed(vec![r1, r2, r3], vec![d1, d2, d3]);
+        true
     }
 
     /// One monitoring pass: advances byte counters and rates.
@@ -206,6 +326,15 @@ impl NetEventWatcher {
         }
     }
 
+    /// Parity with the Windows watcher: subscribing is a no-op here; use
+    /// `push_script` to feed events.
+    pub fn start(&mut self, _engine: &WfpEngine) -> Result<(), WatchError> {
+        Ok(())
+    }
+
+    /// Parity with the Windows watcher.
+    pub fn stop(&mut self, _engine: &WfpEngine) {}
+
     pub fn push_script(&mut self, events: Vec<ScriptedEvent>) {
         *self.queue.lock().unwrap() = events;
     }
@@ -255,11 +384,50 @@ mod tests {
         assert_eq!(e.install_state(), crate::InstallState::Enabled);
         let g = e.add_app_filter("a.exe", "a.exe", true, &[]).unwrap();
         assert!(!g.as_hyphenated().to_string().is_empty());
-        assert_eq!(e.filter_count(), 1);
+        // Default deny + loopback + rules add their filters.
+        assert_eq!(e.add_default_deny("#deny", "deny", true, true).unwrap(), 4);
+        assert_eq!(e.add_loopback_permit("#lo", "lo").unwrap(), 4);
+        let n = e
+            .add_rule_filter(
+                "rule dns",
+                "dns",
+                "53",
+                "",
+                xwall_core::rules::Direction::Outbound,
+                xwall_core::rules::AddressFamily::Any,
+                0,
+                true,
+                weights::RULE_USER,
+                None,
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(e.filter_count(), 10);
         e.remove_owner_filters("a.exe").unwrap();
+        assert_eq!(e.filter_count(), 9);
+        e.reset_filters().unwrap();
         assert_eq!(e.filter_count(), 0);
         e.uninstall().unwrap();
         assert_eq!(e.install_state(), crate::InstallState::Disabled);
+    }
+
+    #[test]
+    fn bad_rule_string_rejected() {
+        let e = WfpEngine::new();
+        e.install(false).unwrap();
+        let r = e.add_rule_filter(
+            "r",
+            "r",
+            "999.999.1.1",
+            "",
+            xwall_core::rules::Direction::Any,
+            xwall_core::rules::AddressFamily::Any,
+            0,
+            true,
+            weights::RULE_USER,
+            None,
+        );
+        assert!(r.is_err());
     }
 
     #[test]
@@ -287,6 +455,14 @@ mod tests {
         let pass2 = t.tick();
         assert_eq!(pass2[0].bytes_in, 3000);
         assert!((pass2[0].rate_in - 1500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn demo_seeding_only_once() {
+        let mut t = ConnectionTable::new();
+        assert!(t.seed_demo_if_empty());
+        assert!(!t.seed_demo_if_empty());
+        assert_eq!(t.tick().len(), 3);
     }
 
     #[test]

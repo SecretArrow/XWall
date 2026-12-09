@@ -43,9 +43,12 @@ export function ConnectionsPage({ snap, onAction }: { snap: DashboardSnapshot; o
                 <td className="right">{(c.rate_out / 1024).toFixed(1)} KiB/s</td>
                 <td className="right">{c.pid}</td>
                 <td>
-                  <button className="btn small danger" onClick={() => {
-                    quickBlock(c.app_id).then(() => onAction(`Quick blocked ${c.app_id}`, "danger"));
-                  }}>Block app</button>
+                  {c.app_id ? (
+                    <button className="btn small danger" onClick={() => {
+                      quickBlock(c.app_id).then(() => onAction(`Quick blocked ${c.app_id.split("\\").pop()}`, "danger"))
+                        .catch((e) => onAction(`Failed: ${String(e)}`, "danger"));
+                    }}>Block app</button>
+                  ) : <span className="faint">—</span>}
                 </td>
               </tr>
             ))}

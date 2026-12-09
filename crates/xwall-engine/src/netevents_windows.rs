@@ -2,14 +2,14 @@
 //! converts FWPM_NET_EVENT1 classify events into domain EventLogEntry rows.
 //!
 //! Mirrors simplewall's `src/log.c` chain: subscribe, normalize the struct
-//! layouts, keep CLASSIFY_DROP / CLASSIFY_ALLOW records, and forward rows to
-//! the app's event queue.
+//! layouts, keep CLASSIFY_DROP / CLASSIFY_ALLOW records, and buffer them
+//! on a channel the service drains each tick.
 
 use std::ffi::c_void;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
@@ -31,10 +31,11 @@ impl std::fmt::Display for WatchError {
 
 impl std::error::Error for WatchError {}
 
-/// The subscription handle + sender channel pair.
+/// The subscription handle + buffered channel pair.
 pub struct NetEventWatcher {
     events_handle: Mutex<Option<HANDLE>>,
     sender: Mutex<Option<Sender<EventLogEntry>>>,
+    receiver: Mutex<Option<Receiver<EventLogEntry>>>,
     seq: AtomicU64,
 }
 
@@ -52,25 +53,28 @@ impl NetEventWatcher {
         Self {
             events_handle: Mutex::new(None),
             sender: Mutex::new(None),
+            receiver: Mutex::new(None),
             seq: AtomicU64::new(0),
         }
     }
 
-    /// Simulator-parity API: pull queued events into this process. On
-    /// Windows the callback pushes straight into the app's channel, so
-    /// this returns an empty batch (the queue is the channel itself).
-    pub fn drain(&mut self) -> Vec<xwall_core::net::EventLogEntry> {
-        Vec::new()
-    }
-
-    /// Subscribe with the given engine handle; rows flow into `sender`.
-    pub fn start(&self, engine: HANDLE, sender: Sender<EventLogEntry>) -> Result<(), WatchError> {
-        *self.sender.lock().map_err(|e| WatchError(e.to_string()))? = Some(sender);
-        let mut sub: FWPM_NET_EVENT_SUBSCRIPTION0 = unsafe { mem::zeroed() };
-        let mut handle: HANDLE = std::ptr::null_mut();
+    /// Subscribe to classify events on an installed engine. The callback
+    /// pushes rows into an internal channel; `drain` pulls them out.
+    pub fn start(&mut self, engine: &super::WfpEngine) -> Result<(), WatchError> {
+        let Some(handle) = engine.raw_handle() else {
+            return Err(WatchError("engine not open".into()));
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.sender.lock().map_err(|e| WatchError(e.to_string()))? = Some(tx);
+        *self
+            .receiver
+            .lock()
+            .map_err(|e| WatchError(e.to_string()))? = Some(rx);
+        let sub: FWPM_NET_EVENT_SUBSCRIPTION0 = unsafe { mem::zeroed() };
+        let mut sub_handle: HANDLE = std::ptr::null_mut();
         let context = self as *const _ as *const c_void;
         let hr = unsafe {
-            FwpmNetEventSubscribe0(engine, &sub, Some(on_net_event), context, &mut handle)
+            FwpmNetEventSubscribe0(handle, &sub, Some(on_net_event), context, &mut sub_handle)
         };
         if hr != 0 {
             return Err(WatchError(format!("FwpmNetEventSubscribe0 hr=0x{hr:08x}")));
@@ -78,18 +82,39 @@ impl NetEventWatcher {
         *self
             .events_handle
             .lock()
-            .map_err(|e| WatchError(e.to_string()))? = Some(handle);
+            .map_err(|e| WatchError(e.to_string()))? = Some(sub_handle);
         Ok(())
     }
 
-    /// Stop the subscription. `engine` is the WFP engine handle used at
-    /// subscription time.
-    pub fn stop(&self, engine: HANDLE) {
+    /// Stop the subscription (needs the same open engine).
+    pub fn stop(&mut self, engine: &super::WfpEngine) {
+        let Some(handle) = engine.raw_handle() else {
+            return;
+        };
         if let Ok(mut guard) = self.events_handle.lock() {
             if let Some(h) = guard.take() {
-                unsafe { FwpmNetEventUnsubscribe0(engine, h) };
+                unsafe { FwpmNetEventUnsubscribe0(handle, h) };
             }
         }
+    }
+
+    /// Simulator-parity API: pull queued events into this process.
+    pub fn drain(&mut self) -> Vec<EventLogEntry> {
+        let rx = match self.receiver.lock() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let Some(rx) = rx.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while out.len() < 500 {
+            match rx.try_recv() {
+                Ok(e) => out.push(e),
+                Err(_) => break,
+            }
+        }
+        out
     }
 }
 
@@ -132,12 +157,22 @@ unsafe extern "system" fn on_net_event(context: *mut c_void, event: *const FWPM_
         _ => Proto::Udp,
     };
 
-    let filter_id = {
-        let p = e.Anonymous.classifyDrop;
-        if p.is_null() {
-            0
+    let (filter_id, inbound, layer_name) = {
+        let drop = e.Anonymous.classifyDrop;
+        if drop.is_null() {
+            (0u64, false, "WFP".to_string())
         } else {
-            unsafe { (*p).filterId }
+            let d = unsafe { &*drop };
+            // msFwpDirection: FWP_DIRECTION_OUTBOUND = 0, INBOUND = 1.
+            let inbound = d.msFwpDirection == 1;
+            // layerId is the well-known FWPM_LAYER_* index; map the two ALE
+            // auth layers we install on, fall back to a generic name.
+            let layer_name = if inbound {
+                "ALE_AUTH_RECV_ACCEPT".to_string()
+            } else {
+                "ALE_AUTH_CONNECT".to_string()
+            };
+            (d.filterId, inbound, layer_name)
         }
     };
 
@@ -152,9 +187,9 @@ unsafe extern "system" fn on_net_event(context: *mut c_void, event: *const FWPM_
         remote_port: hdr.remotePort,
         proto,
         allowed,
-        filter_name: format!("#{filter_id}"),
-        layer: String::new(),
-        inbound: (hdr.flags & 0x1) == 0,
+        filter_name: format!("#{filter_id:#x}"),
+        layer: layer_name,
+        inbound,
     };
     if let Some(sender) = watcher.sender.lock().ok().and_then(|g| g.as_ref().cloned()) {
         let _ = sender.send(entry);

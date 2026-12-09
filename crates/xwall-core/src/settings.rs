@@ -56,6 +56,8 @@ pub struct Settings {
     pub start_minimized: bool,
     pub autostart: bool,
     pub close_to_tray: bool,
+    /// Re-install the firewall filters automatically when the app starts.
+    pub firewall_on_start: bool,
     pub theme: String,
     pub language: String,
     pub confirm_exit: bool,
@@ -96,6 +98,7 @@ impl Default for Settings {
             start_minimized: false,
             autostart: false,
             close_to_tray: true,
+            firewall_on_start: false,
             theme: "dark".into(),
             language: "en".into(),
             confirm_exit: true,

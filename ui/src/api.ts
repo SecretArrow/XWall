@@ -1,8 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { DashboardSnapshot, Rule, Settings } from "./types";
+import type { AppStatus, DashboardSnapshot, Rule, Settings } from "./types";
 
 export async function getDashboard(): Promise<DashboardSnapshot> {
   return invoke("get_dashboard");
+}
+
+export async function getStatus(): Promise<AppStatus> {
+  return invoke("get_status");
 }
 
 export async function tick(): Promise<DashboardSnapshot> {
@@ -39,6 +43,18 @@ export async function upsertRule(rule: Rule): Promise<void> {
 
 export async function deleteRule(name: string): Promise<void> {
   return invoke("delete_rule", { name });
+}
+
+export async function setAutostart(enabled: boolean): Promise<void> {
+  return invoke("set_autostart", { enabled });
+}
+
+export async function exportData(kind: string, format: string): Promise<string> {
+  return invoke("export_data", { kind, format });
+}
+
+export async function restartElevated(): Promise<void> {
+  return invoke("restart_elevated");
 }
 
 /// Fallback bridge when running in a plain browser (no Tauri backend):

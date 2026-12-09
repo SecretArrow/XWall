@@ -14,6 +14,9 @@ pub struct ProcSample {
     /// Cumulative disk bytes read/written if available.
     pub disk_read: u64,
     pub disk_written: u64,
+    /// Disk I/O rates in bytes/sec (measured by the sampler source).
+    pub disk_read_rate: f64,
+    pub disk_write_rate: f64,
     /// Total inbound bytes reported by the engine (socket-based).
     pub bytes_in: u64,
     /// Total outbound bytes reported by the engine.
@@ -52,7 +55,7 @@ impl Sampler {
         let cores = system_cpu_cores.max(1) as f64;
         let mut out = Vec::with_capacity(samples.len());
         for s in samples {
-            let (cpu_percent, rate_in, rate_out, dr, dw) = if let Some(p) = self.prev.get(&s.pid) {
+            let (cpu_percent, rate_in, rate_out) = if let Some(p) = self.prev.get(&s.pid) {
                 let cpu = {
                     // `cpu_ticks` is cumulative CPU-milliseconds; a process
                     // that burns one core for the whole window scores
@@ -63,11 +66,9 @@ impl Sampler {
                 };
                 let ri = xwall_core::stats::rate_per_sec(p.bytes_in, s.bytes_in, dt);
                 let ro = xwall_core::stats::rate_per_sec(p.bytes_out, s.bytes_out, dt);
-                let rd = xwall_core::stats::rate_per_sec(p.disk_read, s.disk_read, dt);
-                let wd = xwall_core::stats::rate_per_sec(p.disk_written, s.disk_written, dt);
-                (cpu as f32, ri, ro, rd, wd)
+                (cpu as f32, ri, ro)
             } else {
-                (0.0, 0.0, 0.0, 0.0, 0.0)
+                (0.0, 0.0, 0.0)
             };
             out.push((
                 s.pid,
@@ -79,8 +80,8 @@ impl Sampler {
                     net_bytes_in: s.bytes_in,
                     net_bytes_out: s.bytes_out,
                     connections: 0,
-                    disk_read_rate: dr,
-                    disk_write_rate: dw,
+                    disk_read_rate: s.disk_read_rate,
+                    disk_write_rate: s.disk_write_rate,
                     sampled_at: now_ms as i64,
                 },
             ));
@@ -132,6 +133,8 @@ mod tests {
             memory: 0,
             disk_read: 0,
             disk_written: 0,
+            disk_read_rate: 0.0,
+            disk_write_rate: 0.0,
             bytes_in: 0,
             bytes_out: 0,
         }];
@@ -143,6 +146,8 @@ mod tests {
             memory: 0,
             disk_read: 0,
             disk_written: 0,
+            disk_read_rate: 0.0,
+            disk_write_rate: 0.0,
             bytes_in: 1000,
             bytes_out: 2000,
         }];
@@ -167,6 +172,8 @@ mod tests {
             memory: 0,
             disk_read: 0,
             disk_written: 0,
+            disk_read_rate: 0.0,
+            disk_write_rate: 0.0,
             bytes_in: 0,
             bytes_out: 0,
         };

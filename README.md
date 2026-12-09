@@ -4,12 +4,37 @@
 [henrypp/simplewall](https://github.com/henrypp/simplewall), with a modern
 web UI and live per-app resource statistics.
 
-> **Status: v0.1.0 (alpha).** The domain layer, rule engine, monitoring
-> pipeline and UI are complete and fully tested; the Windows Filtering
-> Platform (WFP) binding is present and compiles but has not yet been
-> exercised on a live Windows machine — treat v0.1.0 as a preview build
-> (see [Roadmap](#roadmap)). Data can be inspected on the real tables via
-> the simulator used in dev/CI.
+> **Status: v0.1.3.** The Windows path is now fully wired end-to-end:
+> the app ships with a `requireAdministrator` manifest, so the WFP engine
+> can install real default-deny + permit filters, per-app blocks, rule
+> conditions, and the live net-event feed. Monitoring reads real
+> per-process CPU/RAM and real per-connection TCP byte counters
+> (GetPerTcpConnectionEStats; UDP byte accounting lands in v0.2).
+> Non-Windows builds run the deterministic simulator (dev/CI only).
+
+## What's new in v0.1.3
+
+- **Firewall actually filters**: default-deny on inbound/outbound layers,
+  app-id-blob-scoped permits/blocks, loopback permit, and rule strings
+  compiled into real WFP conditions (address/mask, port range, protocol)
+  with the simplewall weight ladder.
+- **Crash-safe engine lifecycle**: unique filter keys per layer, stale
+  filters from a previous run are purged on install, uninstall enumerates
+  the whole sublayer so nothing leaks, persistent installs are re-detected
+  on startup.
+- **Real stats**: per-process CPU% from a persistent sampler (no more
+  always-zero CPU), per-app RAM, and per-socket download/upload rates from
+  TCP EStats counters. The Apps list auto-populates from running
+  processes.
+- **Admin enforcement**: embedded manifest requests elevation; the UI
+  shows a banner + "Restart as admin" fallback and a full engine status
+  panel.
+- **Tray**: menu (show / toggle firewall / start with Windows / quit),
+  close-to-tray, start minimized, autostart via the HKCU Run key.
+- **Export**: connections/events/apps as CSV or JSON into your Downloads
+  folder.
+- Rule edits, deletes and setting changes re-apply to the engine
+  immediately; profile persistence keeps only user decisions.
 
 ## What it does
 
@@ -100,8 +125,6 @@ lifecycle end-to-end with the simulator.
 
 ## Roadmap to v0.2
 
-- [ ] Live-fire WFP validation on Windows (app-id blob conditions on
-      all four ALE layers, real net-event subscription normalization).
 - [ ] Notification center (toast queue driven by blocked events) with
       allow/block actions.
 - [ ] Auto rules (publisher/path-pattern) as in simplewall.

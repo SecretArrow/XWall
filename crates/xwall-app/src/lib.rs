@@ -2,4 +2,4 @@
 
 pub mod service;
 
-pub use service::{AppService, DashboardSnapshot, ServiceError};
+pub use service::{AppService, DashboardSnapshot, ServiceError, ServiceStatus};

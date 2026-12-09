@@ -4893,7 +4893,7 @@ dependencies = [
 
 [[package]]
 name = "xwall"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4902,20 +4902,21 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "thiserror 2.0.21",
+ "windows-sys 0.59.0",
  "xwall-app",
  "xwall-core",
 ]
 
 [[package]]
 name = "xwall-app"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
  "sysinfo",
  "thiserror 2.0.21",
- "tracing",
+ "windows-sys 0.59.0",
  "xwall-core",
  "xwall-engine",
  "xwall-monitor",
@@ -4923,7 +4924,7 @@ dependencies = [
 
 [[package]]
 name = "xwall-core"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -4934,13 +4935,11 @@ dependencies = [
 
 [[package]]
 name = "xwall-engine"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
- "tracing",
  "uuid",
  "windows-sys 0.59.0",
  "xwall-core",
@@ -4948,7 +4947,7 @@ dependencies = [
 
 [[package]]
 name = "xwall-monitor"
-version = "0.1.0"
+version = "0.1.3"
 dependencies = [
  "approx",
  "serde",

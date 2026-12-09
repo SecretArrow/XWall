@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import type { DashboardSnapshot } from "./types";
-import { getDashboard, setFiltering, tick, demoDashboard, isBrowserFallback, setBrowserFallback } from "./api";
+import type { AppStatus, DashboardSnapshot } from "./types";
+import { getDashboard, getStatus, setFiltering, tick, restartElevated, demoDashboard, isBrowserFallback, setBrowserFallback } from "./api";
 import { DashboardPage } from "./pages/Dashboard";
 import { AppsPage } from "./pages/Apps";
 import { ConnectionsPage } from "./pages/Connections";
@@ -24,6 +24,7 @@ const NAV: { id: Page; label: string; icon: string }[] = [
 export default function App() {
   const [page, setPage] = useState<Page>("dashboard");
   const [snap, setSnap] = useState<DashboardSnapshot | null>(null);
+  const [status, setStatus] = useState<AppStatus | null>(null);
   const [connected, setConnected] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
@@ -35,6 +36,10 @@ export default function App() {
   }, []);
 
   const onAction = pushToast;
+
+  const refreshStatus = useCallback(() => {
+    getStatus().then(setStatus).catch(() => {});
+  }, []);
 
   // Detect Tauri availability; fall back to demo data in a plain browser.
   useEffect(() => {
@@ -48,12 +53,26 @@ export default function App() {
       return () => clearInterval(iv);
     }
     getDashboard().then((s) => { setSnap(s); setConnected(true); }).catch(() => setSnap(demoDashboard()));
+    refreshStatus();
     let unlisten: (() => void) | undefined;
+    let unlistenState: (() => void) | undefined;
+    let unlistenError: (() => void) | undefined;
     listen("dashboard://tick", () => {
       tick().then(setSnap).catch(() => {});
     }).then((u) => { unlisten = u; });
-    return () => unlisten?.();
-  }, []);
+    listen("install_state_changed", () => {
+      tick().then(setSnap).catch(() => {});
+      refreshStatus();
+    }).then((u) => { unlistenState = u; });
+    listen("xwall://error", (e) => {
+      pushToast(`Engine: ${String(e.payload)}`, "danger");
+    }).then((u) => { unlistenError = u; });
+    return () => {
+      unlisten?.();
+      unlistenState?.();
+      unlistenError?.();
+    };
+  }, [pushToast, refreshStatus]);
 
   const toggleFirewall = async () => {
     const enabled = snap?.install_state === "disabled";
@@ -61,6 +80,7 @@ export default function App() {
       await setFiltering(enabled);
       pushToast(enabled ? "Firewall enabled" : "Firewall disabled", enabled ? "ok" : "danger");
       tick().then(setSnap).catch(() => {});
+      refreshStatus();
     } catch (e) {
       pushToast(`Failed: ${String(e)}`, "danger");
     }
@@ -100,7 +120,9 @@ export default function App() {
         <div className="sidebar-footer">
           <span className={`state-dot ${snap.install_state === "disabled" ? "off" : "on"}`} />
           {snap.install_state === "disabled" ? "Firewall off" : "Firewall on"}
-          {!isBrowserFallback() && connected && <span className="faint">· live</span>}
+          {isBrowserFallback()
+            ? <span className="faint">· browser demo</span>
+            : <span className="faint">· {status?.live_engine === false ? "simulated" : connected ? "live" : "connecting"}</span>}
         </div>
       </aside>
 
@@ -115,6 +137,20 @@ export default function App() {
             {snap.install_state === "disabled" ? "Enable firewall" : "Disable firewall"}
           </button>
         </div>
+        {status && (!status.elevated || status.last_error) && (
+          <div className="banner-warn">
+            <span>
+              {!status.elevated
+                ? "XWall is not running as administrator — the firewall engine is disabled."
+                : `Engine error: ${status.last_error}`}
+            </span>
+            {!status.elevated && (
+              <button className="btn small danger" onClick={() => {
+                restartElevated().catch((e) => pushToast(`Restart failed: ${String(e)}`, "danger"));
+              }}>Restart as admin</button>
+            )}
+          </div>
+        )}
         <div className="content">
           {page === "dashboard" && <DashboardPage snap={snap} />}
           {page === "apps" && <AppsPage snap={snap} onAction={onAction} />}

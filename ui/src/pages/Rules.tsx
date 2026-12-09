@@ -33,14 +33,22 @@ export function RulesPage({ onAction }: { onAction: (msg: string, kind?: "ok" | 
                 <td>{r.action === "block" ? <span className="badge blocked">block</span> : <span className="badge ok">allow</span>}</td>
                 <td>{r.enabled ? <span className="badge ok">on</span> : <span className="badge dim">off</span>}</td>
                 <td>
-                  {!r.readonly && (
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button className="btn small" onClick={() => setEditing({ ...r })}>Edit</button>
-                      <button className="btn small danger" onClick={() => {
-                        deleteRule(r.name).then(() => { onAction(`Deleted rule ${r.name}`); reload(); });
-                      }}>Delete</button>
-                    </div>
-                  )}
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button className="btn small" onClick={() => {
+                      upsertRule({ ...r, enabled: !r.enabled }).then(() => {
+                        onAction(`${r.enabled ? "Disabled" : "Enabled"} rule ${r.name}`);
+                        reload();
+                      }).catch((e) => onAction(`Failed: ${String(e)}`, "danger"));
+                    }}>{r.enabled ? "Disable" : "Enable"}</button>
+                    {!r.readonly && (
+                      <>
+                        <button className="btn small" onClick={() => setEditing({ ...r })}>Edit</button>
+                        <button className="btn small danger" onClick={() => {
+                          deleteRule(r.name).then(() => { onAction(`Deleted rule ${r.name}`); reload(); });
+                        }}>Delete</button>
+                      </>
+                    )}
+                  </div>
                 </td>
               </tr>
             ))}
