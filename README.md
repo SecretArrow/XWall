@@ -4,13 +4,28 @@
 [henrypp/simplewall](https://github.com/henrypp/simplewall), with a modern
 web UI and live per-app resource statistics.
 
-> **Status: v0.1.3.** The Windows path is now fully wired end-to-end:
+> **Status: v0.1.4.** The Windows path is now fully wired end-to-end:
 > the app ships with a `requireAdministrator` manifest, so the WFP engine
 > can install real default-deny + permit filters, per-app blocks, rule
 > conditions, and the live net-event feed. Monitoring reads real
 > per-process CPU/RAM and real per-connection TCP byte counters
 > (GetPerTcpConnectionEStats; UDP byte accounting lands in v0.2).
 > Non-Windows builds run the deterministic simulator (dev/CI only).
+
+## What's new in v0.1.4
+
+- **Fixed per-app filters on all four ALE layers**: the previous build
+  reused one filter key across layers, so only the first layer installed
+  and allow/block errored — every filter now gets its own key per layer,
+  tracked the moment it is added.
+- **Fixed incremental rule updates**: editing/deleting a rule now really
+  deletes its old filters (the previous build tracked placeholder keys,
+  so stale rule filters survived until the next full re-apply).
+- Partial-failure safety: a mid-way filter-add failure leaves a
+  consistent, removable state.
+- Hermetic service tests (temp profile dirs) plus layout-pinning tests
+  that assert the exact filter set after full rebuilds, rule edits and
+  deletes.
 
 ## What's new in v0.1.3
 

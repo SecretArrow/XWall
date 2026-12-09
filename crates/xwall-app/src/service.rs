@@ -883,9 +883,67 @@ mod tests {
 
     use super::*;
 
+    /// Hermetic service instance: own temp profile dir so tests cannot
+    /// read or write the user's real profile.
+    fn test_service() -> AppService {
+        let dir = std::env::temp_dir().join(format!(
+            "xwall-svc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        AppService::new_with_profile_dir(Some(dir))
+    }
+
+    /// Exact wiring of one full rebuild on the simulator: default deny
+    /// (2 directions × 2 layers) + loopback (4 layers) + the 5 builtin
+    /// system rules (parts: 2+1+1+1+1) + one app permit.
+    #[test]
+    fn apply_all_filters_matches_expected_layout() {
+        let svc = test_service();
+        svc.bootstrap().unwrap();
+        svc.set_filtering(true).unwrap();
+        let base = svc.engine.filter_count();
+        assert_eq!(base, 4 + 4 + 6, "default-deny + loopback + builtin rules");
+
+        // Allowing one app adds exactly one permit (sim: one entry).
+        {
+            let mut apps = svc.apps.lock().unwrap();
+            let a = AppEntry::new("demo_app_101".into(), "Demo App".into(), AppKind::Regular);
+            apps.upsert(a);
+        }
+        svc.set_app_enabled("demo_app_101", true).unwrap();
+        assert_eq!(svc.engine.filter_count(), base + 1);
+
+        // Re-enabling the same app must not duplicate its filter.
+        svc.set_app_enabled("demo_app_101", true).unwrap();
+        assert_eq!(svc.engine.filter_count(), base + 1);
+
+        // A scoped rule with 2 remote parts adds 2 filters.
+        let mut r = Rule::new("scoped");
+        r.rule_remote = "1.1.1.1:443;8.8.8.8".into();
+        r.apps = vec!["demo_app_101".into()];
+        svc.upsert_rule(r).unwrap();
+        assert_eq!(svc.engine.filter_count(), base + 3);
+        // Editing the rule replaces (not accumulates) its filters.
+        let mut r2 = Rule::new("scoped");
+        r2.rule_remote = "1.1.1.1".into();
+        r2.apps = vec!["demo_app_101".into()];
+        svc.upsert_rule(r2).unwrap();
+        assert_eq!(svc.engine.filter_count(), base + 2);
+        // Deleting removes them again.
+        svc.delete_rule("scoped").unwrap();
+        assert_eq!(svc.engine.filter_count(), base + 1);
+        svc.set_filtering(false).unwrap();
+        assert_eq!(svc.engine.filter_count(), 0);
+    }
+
     #[test]
     fn service_lifecycle_and_snapshot() {
-        let svc = AppService::new();
+        let svc = test_service();
         svc.bootstrap().unwrap();
         // Enable filtering.
         let state = svc.set_filtering(true).unwrap();
@@ -926,7 +984,7 @@ mod tests {
 
     #[test]
     fn tick_produces_snapshot_with_real_sys() {
-        let svc = AppService::new();
+        let svc = test_service();
         svc.bootstrap().unwrap();
         let _ = svc.set_filtering(true).unwrap();
         let snap = svc.tick().unwrap();
@@ -939,7 +997,7 @@ mod tests {
 
     #[test]
     fn rules_upsert_and_delete_reapply() {
-        let svc = AppService::new();
+        let svc = test_service();
         svc.bootstrap().unwrap();
         svc.set_filtering(true).unwrap();
         let before = svc.engine.filter_count();
@@ -956,7 +1014,7 @@ mod tests {
 
     #[test]
     fn export_writes_file() {
-        let svc = AppService::new();
+        let svc = test_service();
         svc.bootstrap().unwrap();
         let _ = svc.tick().unwrap();
         for kind in ["connections", "events", "apps"] {
@@ -966,5 +1024,18 @@ mod tests {
                 let _ = std::fs::remove_file(&p);
             }
         }
+    }
+
+    #[test]
+    fn export_connections_csv_has_demo_rows() {
+        let svc = test_service();
+        svc.bootstrap().unwrap();
+        svc.tick().unwrap();
+        let p = svc.export("connections", "csv").unwrap();
+        let content = std::fs::read_to_string(&p).unwrap();
+        assert!(content.starts_with("proto,local,remote,state"));
+        // Simulator demo traffic seeded on tick → 3 data rows.
+        assert_eq!(content.lines().count(), 4, "header + 3 demo rows");
+        let _ = std::fs::remove_file(&p);
     }
 }

@@ -289,6 +289,9 @@ impl WfpEngine {
     /// Add an app-level permit/block filter (owner = app id key). The app
     /// blob scopes the filter to that executable only. Blocks sit above
     /// the rule ladder (user decision beats every global allow).
+    ///
+    /// One filter per ALE layer, each with its own key; every key is
+    /// tracked under the owner so incremental teardown really deletes them.
     pub fn add_app_filter(
         &self,
         owner: &str,
@@ -297,7 +300,6 @@ impl WfpEngine {
         app_blob: &[u8],
     ) -> Result<Uuid, WfpError> {
         let engine = self.open()?;
-        let key = Uuid::new_v4();
         let mut conds: Vec<Cond> = Vec::new();
         if !app_blob.is_empty() {
             conds.push(Cond::AppBlob(app_blob.to_vec()));
@@ -307,12 +309,15 @@ impl WfpEngine {
         } else {
             xwall_core::rules::weights::HIGHEST
         };
+        let mut keys: Vec<Uuid> = Vec::with_capacity(LAYERS.len());
         for &(layer, _fam, _side) in LAYERS {
+            let key = Uuid::new_v4();
             let g = uuid_to_guid(&key);
             add_filter_one(engine, g, layer, display, allow, weight, &conds).map_err(WfpError)?;
+            self.track(owner, key);
+            keys.push(key);
         }
-        self.track(owner, key);
-        Ok(key)
+        Ok(keys[0])
     }
 
     /// Add filters for one rule string. Every parsed part becomes one
@@ -368,9 +373,11 @@ impl WfpEngine {
                 if conds.is_empty() {
                     continue; // never add a condition-free filter
                 }
-                let g = uuid_to_guid(&Uuid::new_v4());
+                let key = Uuid::new_v4();
+                let g = uuid_to_guid(&key);
                 add_filter_one(engine, g, layer, display, allow, weight, &conds)
                     .map_err(WfpError)?;
+                self.track(owner, key);
                 added += 1;
             }
             for p in &local_parts {
@@ -391,14 +398,13 @@ impl WfpEngine {
                 if conds.is_empty() {
                     continue;
                 }
-                let g = uuid_to_guid(&Uuid::new_v4());
+                let key = Uuid::new_v4();
+                let g = uuid_to_guid(&key);
                 add_filter_one(engine, g, layer, display, allow, weight, &conds)
                     .map_err(WfpError)?;
+                self.track(owner, key);
                 added += 1;
             }
-        }
-        if added > 0 {
-            self.track(owner, Uuid::new_v4());
         }
         Ok(added)
     }
@@ -422,7 +428,8 @@ impl WfpEngine {
             if !want {
                 continue;
             }
-            let g = uuid_to_guid(&Uuid::new_v4());
+            let key = Uuid::new_v4();
+            let g = uuid_to_guid(&key);
             add_filter_one(
                 engine,
                 g,
@@ -433,10 +440,8 @@ impl WfpEngine {
                 &[],
             )
             .map_err(WfpError)?;
+            self.track(owner, key);
             added += 1;
-        }
-        if added > 0 {
-            self.track(owner, Uuid::new_v4());
         }
         Ok(added)
     }
@@ -446,7 +451,8 @@ impl WfpEngine {
         let engine = self.open()?;
         let mut added = 0usize;
         for &(layer, _fam, _side) in LAYERS {
-            let g = uuid_to_guid(&Uuid::new_v4());
+            let key = Uuid::new_v4();
+            let g = uuid_to_guid(&key);
             add_filter_one(
                 engine,
                 g,
@@ -457,10 +463,8 @@ impl WfpEngine {
                 &[Cond::Loopback],
             )
             .map_err(WfpError)?;
+            self.track(owner, key);
             added += 1;
-        }
-        if added > 0 {
-            self.track(owner, Uuid::new_v4());
         }
         Ok(added)
     }
@@ -472,6 +476,8 @@ impl WfpEngine {
         }
     }
 
+    /// Record a freshly installed filter key under its owner so
+    /// `remove_owner_filters` can really delete it later.
     fn track(&self, owner: &str, key: Uuid) {
         if let Ok(mut map) = self.filter_guids.lock() {
             map.entry(owner.to_string()).or_default().push(key);
