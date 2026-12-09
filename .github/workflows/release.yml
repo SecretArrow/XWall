@@ -48,7 +48,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $exe = Get-ChildItem -Path "src-tauri\target" -Filter "xwall.exe" -Recurse | Select-Object -First 1
+          # Workspace root is the repo root: artifacts land in /target/release.
+          $exe = Get-ChildItem -Path "target", "src-tauri\target" -Filter "xwall.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $exe) { throw "xwall.exe not found" }
           $portableDir = "xwall-portable"
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
