@@ -43,13 +43,12 @@ jobs:
           releaseDraft: false
           releasePrerelease: false
           projectPath: .
-          args: --config src-tauri/tauri.conf.json
 
       - name: Assemble portable pack
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $exe = Get-ChildItem -Path "src-tauri\target\release" -Filter "xwall.exe" -Recurse | Select-Object -First 1
+          $exe = Get-ChildItem -Path "src-tauri\target" -Filter "xwall.exe" -Recurse | Select-Object -First 1
           if (-not $exe) { throw "xwall.exe not found" }
           $portableDir = "xwall-portable"
           New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
