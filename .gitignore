@@ -1,0 +1,22 @@
+# Rust
+/target
+**/target
+Cargo.lock.bak
+
+# Node / UI
+ui/node_modules/
+ui/dist/
+*.local
+
+# Logs & secrets
+*.log
+.env
+.secrets/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/

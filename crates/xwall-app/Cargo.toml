@@ -1,0 +1,19 @@
+[package]
+name = "xwall-app"
+description = "XWall application service layer (platform-independent, headless-testable)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+xwall-core = { path = "../xwall-core" }
+xwall-engine = { path = "../xwall-engine" }
+xwall-monitor = { path = "../xwall-monitor" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+sysinfo = "0.32"

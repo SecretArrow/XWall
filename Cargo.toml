@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xwall-app",
+    "crates/xwall-core",
+    "crates/xwall-engine",
+    "crates/xwall-monitor",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/SecretArrow/XWall"
+authors = ["SecretArrow"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uuid = { version = "1.11", features = ["v4", "v5"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+dirs = "5.0"
+tracing = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
+panic = "abort"
+
+[profile.release.package."*"]
+opt-level = 3

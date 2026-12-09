@@ -1,0 +1,68 @@
+[
+  {
+    "name": "Allow loopback (system)",
+    "rule": "127.0.0.0/8;::1",
+    "direction": "any",
+    "protocol": 0,
+    "action": "allow",
+    "apps": [],
+    "group": "system",
+    "enabled": true,
+    "readonly": true
+  },
+  {
+    "name": "Allow DNS (UDP/TCP 53)",
+    "rule": "53",
+    "direction": "outbound",
+    "protocol": 0,
+    "action": "allow",
+    "apps": ["c:\\windows\\system32\\svchost.exe"],
+    "group": "system",
+    "enabled": true,
+    "readonly": true
+  },
+  {
+    "name": "Allow NTP (UDP 123)",
+    "rule": "123",
+    "direction": "outbound",
+    "protocol": 17,
+    "action": "allow",
+    "apps": ["c:\\windows\\system32\\svchost.exe"],
+    "group": "system",
+    "enabled": true,
+    "readonly": true
+  },
+  {
+    "name": "Allow DHCP (UDP 67-68)",
+    "rule": "67-68",
+    "direction": "outbound",
+    "protocol": 17,
+    "action": "allow",
+    "apps": ["c:\\windows\\system32\\svchost.exe"],
+    "group": "system",
+    "enabled": true,
+    "readonly": true
+  },
+  {
+    "name": "Allow ICMPv6 essentials",
+    "rule": "::/0",
+    "direction": "any",
+    "protocol": 58,
+    "action": "allow",
+    "apps": [],
+    "group": "system",
+    "enabled": true,
+    "readonly": true
+  },
+  {
+    "name": "Block telemetry (sample blocklist)",
+    "rule": "93.184.216.0/24;13.107.0.0/16;52.108.0.0/14",
+    "direction": "outbound",
+    "protocol": 0,
+    "action": "block",
+    "apps": [],
+    "group": "spy",
+    "enabled": false,
+    "readonly": false
+  }
+]

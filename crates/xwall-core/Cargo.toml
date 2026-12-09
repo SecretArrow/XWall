@@ -1,0 +1,15 @@
+[package]
+name = "xwall-core"
+description = "XWall core domain: rules, apps, settings, event log, statistics ring buffers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+dirs.workspace = true

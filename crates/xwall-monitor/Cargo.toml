@@ -1,0 +1,16 @@
+[package]
+name = "xwall-monitor"
+description = "XWall resource monitor: per-app CPU/RAM/disk/network sampling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+xwall-core = { path = "../xwall-core" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+approx = "0.5"

@@ -1,0 +1,137 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import type { DashboardSnapshot } from "./types";
+import { getDashboard, setFiltering, tick, demoDashboard, isBrowserFallback, setBrowserFallback } from "./api";
+import { DashboardPage } from "./pages/Dashboard";
+import { AppsPage } from "./pages/Apps";
+import { ConnectionsPage } from "./pages/Connections";
+import { EventsPage } from "./pages/Events";
+import { RulesPage } from "./pages/Rules";
+import { SettingsPage } from "./pages/Settings";
+
+type Page = "dashboard" | "apps" | "connections" | "events" | "rules" | "settings";
+type Toast = { id: number; msg: string; kind: "ok" | "danger" | "info" };
+
+const NAV: { id: Page; label: string; icon: string }[] = [
+  { id: "dashboard", label: "Dashboard", icon: "▦" },
+  { id: "apps", label: "Apps", icon: "▤" },
+  { id: "connections", label: "Connections", icon: "⇄" },
+  { id: "events", label: "Events", icon: "◔" },
+  { id: "rules", label: "Rules", icon: "⚖" },
+  { id: "settings", label: "Settings", icon: "⚙" },
+];
+
+export default function App() {
+  const [page, setPage] = useState<Page>("dashboard");
+  const [snap, setSnap] = useState<DashboardSnapshot | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastSeq = useRef(0);
+
+  const pushToast = useCallback((msg: string, kind: Toast["kind"] = "info") => {
+    const id = ++toastSeq.current;
+    setToasts((t) => [...t, { id, msg, kind }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3200);
+  }, []);
+
+  const onAction = pushToast;
+
+  // Detect Tauri availability; fall back to demo data in a plain browser.
+  useEffect(() => {
+    const tauri = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    const hasTauri = !!tauri;
+    setBrowserFallback(!hasTauri);
+    if (!hasTauri) {
+      // Browser dev mode: render demo data on a live timer.
+      setSnap(demoDashboard());
+      const iv = setInterval(() => setSnap(demoDashboard()), 1000);
+      return () => clearInterval(iv);
+    }
+    getDashboard().then((s) => { setSnap(s); setConnected(true); }).catch(() => setSnap(demoDashboard()));
+    let unlisten: (() => void) | undefined;
+    listen("dashboard://tick", () => {
+      tick().then(setSnap).catch(() => {});
+    }).then((u) => { unlisten = u; });
+    return () => unlisten?.();
+  }, []);
+
+  const toggleFirewall = async () => {
+    const enabled = snap?.install_state === "disabled";
+    try {
+      await setFiltering(enabled);
+      pushToast(enabled ? "Firewall enabled" : "Firewall disabled", enabled ? "ok" : "danger");
+      tick().then(setSnap).catch(() => {});
+    } catch (e) {
+      pushToast(`Failed: ${String(e)}`, "danger");
+    }
+  };
+
+  if (!snap) return <div className="empty" style={{ height: "100vh" }}>Loading…</div>;
+
+  const titles: Record<Page, string> = {
+    dashboard: "Dashboard",
+    apps: "Apps",
+    connections: "Connections",
+    events: "Events",
+    rules: "Rules",
+    settings: "Settings",
+  };
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-logo">X</div>
+          <div>
+            <div className="brand-name">XWall</div>
+            <div className="brand-sub">Firewall &amp; Resource Monitor</div>
+          </div>
+        </div>
+        {NAV.map((n) => (
+          <div
+            key={n.id}
+            className={`nav-item ${page === n.id ? "active" : ""}`}
+            onClick={() => setPage(n.id)}
+          >
+            <span className="nav-ico">{n.icon}</span>
+            {n.label}
+          </div>
+        ))}
+        <div className="sidebar-footer">
+          <span className={`state-dot ${snap.install_state === "disabled" ? "off" : "on"}`} />
+          {snap.install_state === "disabled" ? "Firewall off" : "Firewall on"}
+          {!isBrowserFallback() && connected && <span className="faint">· live</span>}
+        </div>
+      </aside>
+
+      <main className="main">
+        <div className="topbar">
+          <span className="topbar-title">{titles[page]}</span>
+          <span className="topbar-spacer" />
+          <button
+            className={`btn ${snap.install_state === "disabled" ? "primary" : "danger"}`}
+            onClick={toggleFirewall}
+          >
+            {snap.install_state === "disabled" ? "Enable firewall" : "Disable firewall"}
+          </button>
+        </div>
+        <div className="content">
+          {page === "dashboard" && <DashboardPage snap={snap} />}
+          {page === "apps" && <AppsPage snap={snap} onAction={onAction} />}
+          {page === "connections" && <ConnectionsPage snap={snap} onAction={onAction} />}
+          {page === "events" && <EventsPage snap={snap} />}
+          {page === "rules" && <RulesPage onAction={onAction} />}
+          {page === "settings" && <SettingsPage onAction={onAction} />}
+        </div>
+      </main>
+
+      <div className="toast-stack">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.kind}`}>
+            <span>{t.msg}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

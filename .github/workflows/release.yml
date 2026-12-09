@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & publish (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - run: npm ci
+        working-directory: ui
+
+      - name: Build Tauri (NSIS installer)
+        id: tauri
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "XWall ${{ github.ref_name }}"
+          releaseBody: "Standalone build of XWall. See the README for features and the roadmap."
+          releaseDraft: false
+          releasePrerelease: false
+          projectPath: .
+          args: --config src-tauri/tauri.conf.json
+
+      - name: Assemble portable pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Get-ChildItem -Path "src-tauri\target\release" -Filter "xwall.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "xwall.exe not found" }
+          $portableDir = "xwall-portable"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exe.FullName -Destination "$portableDir\xwall.exe"
+          Copy-Item "README.md" -Destination "$portableDir\README.md"
+          Copy-Item "LICENSE" -Destination "$portableDir\LICENSE"
+          $zip = "xwall-portable-${{ github.ref_name }}.zip"
+          Compress-Archive -Path $portableDir -DestinationPath $zip -Force
+          Write-Host "Portable pack: $zip"
+
+      - name: Upload portable pack to release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $zip = "xwall-portable-$tag.zip"
+          gh release upload "$tag" "$zip" --clobber
