@@ -392,7 +392,7 @@ pub fn run() {
                 .icon(
                     app.default_window_icon()
                         .map(|i| i.clone())
-                        .unwrap_or_else(|| tauri::image::Image::new(Vec::new(), 0, 0)),
+                        .unwrap_or_else(|| tauri::image::Image::new(&Vec::new(), 0, 0)),
                 )
                 .tooltip("XWall")
                 .menu(&menu)

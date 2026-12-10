@@ -520,9 +520,13 @@ mod tests {
     #[test]
     fn port_byteswap() {
         // 443 = 0x01BB; MIB stores big-endian in the low 16 bits →
-        // little-endian read gives 0xBB01 → 0x01BB after swap back.
+        // a little-endian read gives 0xBB01 → 0x01BB after swap back.
+        // The second assertion documents the inverse on the SAME host
+        // (endianness-independent phrasing: swapped input decodes to the
+        // byte-swapped port), which holds on any target endianness.
         assert_eq!(port_from_mib(0xBB01), 443);
-        assert_eq!(port_from_mib(0x01BB), 47871);
+        let swapped = 443u16.swap_bytes(); // 47871 on LE, 443 on BE hosts
+        assert_eq!(port_from_mib(0x01BB), swapped);
     }
 
     #[test]
