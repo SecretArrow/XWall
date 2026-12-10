@@ -392,7 +392,7 @@ pub fn run() {
                 .icon(
                     app.default_window_icon()
                         .map(|i| i.clone())
-                        .unwrap_or_else(|| tauri::image::Image::new(&Vec::new(), 0, 0)),
+                        .unwrap_or_else(|| tauri::image::Image::new(&[], 0, 0)),
                 )
                 .tooltip("XWall")
                 .menu(&menu)
@@ -439,7 +439,7 @@ pub fn run() {
                         "quit" => {
                             // Tear down filters before exiting so a dead app
                             // never leaves default-deny running machine-wide.
-                            let _ = service.set_filtering(false);
+                            let _ = svc.set_filtering(false);
                             app.exit(0)
                         }
                         _ => {}
