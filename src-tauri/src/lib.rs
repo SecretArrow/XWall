@@ -91,11 +91,16 @@ fn save_settings(
 ) -> Result<(), String> {
     let svc = &state.0;
     let old_autostart = svc.settings.lock().unwrap().autostart;
-    *svc.settings.lock().unwrap() = settings;
-    svc.save_settings().map_err(|e| e.to_string())?;
-    let new_autostart = svc.settings.lock().unwrap().autostart;
+    // Registry write first, settings second: a crash between the two
+    // leaves xwall.json claiming autostart while the Run key is empty —
+    // the registry is the source of truth for the next boot.
+    let new_autostart = settings.autostart;
     if new_autostart != old_autostart {
         autostart::set(new_autostart).map_err(|e| e.to_string())?;
+    }
+    *svc.settings.lock().unwrap() = settings;
+    svc.save_settings().map_err(|e| e.to_string())?;
+    if new_autostart != old_autostart {
         update_tray(&app);
     }
     // Reflect filter-affecting settings in the engine immediately.
@@ -152,21 +157,18 @@ fn export_data(
 
 /// Relaunch the app with an elevation prompt (fallback when the manifest
 /// was not honored, e.g. a manually started portable build).
+///
+/// The spawn happens in `RunEvent::Exit` (after the single-instance slot
+/// is freed): spawning earlier lets the elevated child see the dying
+/// parent as "already running" and forward its show-window instead of
+/// launching.
 #[tauri::command]
 fn restart_elevated(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &format!("Start-Process -FilePath '{}' -Verb RunAs", exe.display()),
-            ])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        PENDING_ELEVATED_RELAUNCH.store(true, std::sync::atomic::Ordering::SeqCst);
+        // The RunEvent::Exit handler tears down filters, then spawns the
+        // elevated child once the single-instance slot is being freed.
         app.exit(0);
         Ok(())
     }
@@ -175,6 +177,24 @@ fn restart_elevated(app: tauri::AppHandle) -> Result<(), String> {
         let _ = app;
         Err("elevation restart is only supported on windows".into())
     }
+}
+
+/// Perform the elevated relaunch (RunEvent::Exit context on Windows).
+#[cfg(windows)]
+fn spawn_elevated_relaunch() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            "Start-Process -FilePath ([Environment]::GetEnvironmentVariable('XWALL_RELAUNCH')) -Verb RunAs",
+        ])
+        .env("XWALL_RELAUNCH", exe.display().to_string())
+        .spawn();
 }
 
 /// Windows autostart via the HKCU Run key (no service needed; the app's
@@ -334,10 +354,16 @@ pub fn run() {
 
             // Tray: quick access to show / toggle / autostart / quit.
             let show = MenuItem::with_id(app, "show", "Show XWall", true, None::<&str>)?;
+            // Label derived from the live install state: bootstrap may
+            // have re-attached a persistent install before this runs.
             let firewall = MenuItem::with_id(
                 app,
                 "toggle_firewall",
-                "Enable firewall",
+                if service.install_state() == "disabled" {
+                    "Enable firewall"
+                } else {
+                    "Disable firewall"
+                },
                 true,
                 None::<&str>,
             )?;
@@ -363,7 +389,11 @@ pub fn run() {
             )?;
             let svc = service.clone();
             let tray = TrayIconBuilder::with_id("main")
-                .icon(app.default_window_icon().unwrap().clone())
+                .icon(
+                    app.default_window_icon()
+                        .map(|i| i.clone())
+                        .unwrap_or_else(|| tauri::image::Image::new(Vec::new(), 0, 0)),
+                )
                 .tooltip("XWall")
                 .menu(&menu)
                 .show_menu_on_left_click(true)
@@ -379,15 +409,21 @@ pub fn run() {
                         }
                         "toggle_firewall" => {
                             let enabled = svc.install_state() == "disabled";
-                            match svc.set_filtering(enabled) {
-                                Ok(_) => {
-                                    let _ = app.emit("install_state_changed", enabled);
+                            // Engine round-trips (install/uninstall + full
+                            // filter rebuild) run off the main thread so
+                            // the menu/window never freeze during them.
+                            let app2 = app.clone();
+                            std::thread::spawn(move || {
+                                match svc.set_filtering(enabled) {
+                                    Ok(s) => {
+                                        let _ = app2.emit("install_state_changed", s);
+                                    }
+                                    Err(e) => {
+                                        let _ = app2.emit("xwall://error", e.to_string());
+                                    }
                                 }
-                                Err(e) => {
-                                    let _ = app.emit("xwall://error", e.to_string());
-                                }
-                            }
-                            update_tray(app);
+                                update_tray(&app2);
+                            });
                         }
                         "autostart" => {
                             let checked = svc.settings.lock().unwrap().autostart;
@@ -400,7 +436,12 @@ pub fn run() {
                             }
                             update_tray(app);
                         }
-                        "quit" => app.exit(0),
+                        "quit" => {
+                            // Tear down filters before exiting so a dead app
+                            // never leaves default-deny running machine-wide.
+                            let _ = service.set_filtering(false);
+                            app.exit(0)
+                        }
                         _ => {}
                     }
                 })
@@ -428,8 +469,33 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                 }
+                // close_to_tray = false: the default event loop exits the
+                // app on last-window close WITHOUT filter teardown. The
+                // RunEvent::Exit handler below performs the teardown then.
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(move |app, event| {
+            // Exit handling for EVERY exit path (tray quit, last window
+            // closed, exit(0)): tear down filters first so the machine is
+            // never left with a default-deny and no running app.
+            if let tauri::RunEvent::Exit = event {
+                let svc = app.state::<AppState>().0.clone();
+                let _ = svc.set_filtering(false);
+                // A pending elevated relaunch now runs after the
+                // single-instance slot is freed (see restart_elevated).
+                #[cfg(windows)]
+                if PENDING_ELEVATED_RELAUNCH.load(std::sync::atomic::Ordering::SeqCst) {
+                    spawn_elevated_relaunch();
+                }
+            }
+        });
 }
+
+/// Set by the `restart_elevated` command: the actual spawn is deferred to
+/// `RunEvent::Exit` so the elevated child does not collide with the dying
+/// parent's single-instance registration.
+#[cfg(windows)]
+static PENDING_ELEVATED_RELAUNCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);

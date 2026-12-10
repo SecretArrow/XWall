@@ -5,12 +5,18 @@
 //! per-socket download/upload rates from real byte counters
 //! (GetPerTcpConnectionEStats — collection is enabled on first sight of
 //! each connection, cumulative bytes are diffed between passes).
+//!
+//! Rows are read through the real `MIB_*ROW_OWNER_MODULE` types with
+//! `size_of`-driven strides, so the layout can never drift from what
+//! the OS actually wrote (the earlier byte-offset parser mismatched the
+//! requested table class and produced garbage rows).
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    MIB_TCP6ROW, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCP_STATE,
+    MIB_TCP6ROW_OWNER_MODULE, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_MODULE,
+    MIB_UDP6ROW_OWNER_MODULE, MIB_UDPROW_OWNER_MODULE,
 };
 use xwall_core::net::{ConnState, ConnectionInfo, Proto};
 use xwall_core::stats::rate_per_sec;
@@ -73,11 +79,13 @@ impl ConnectionTable {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let dt = now_ms.saturating_sub(self.last_tick_ms).max(1);
+        let dt = now_ms.saturating_sub(self.last_tick_ms).max(1).min(60_000);
         let mut rows = unsafe { enumerate_sockets(&mut self.stats_enabled)? };
-        // Drop stats bookkeeping for sockets that no longer exist.
-        self.stats_enabled
-            .retain(|k| rows.iter().any(|r| SocketKey::of(r) == *k));
+        // Drop stats bookkeeping for sockets that no longer exist. Build
+        // the key set once (O(n)) instead of re-hashing a SocketKey per
+        // comparison (O(enabled × rows) — visible at thousands of sockets).
+        let live: HashSet<SocketKey> = rows.iter().map(SocketKey::of).collect();
+        self.stats_enabled.retain(|k| live.contains(k));
         let prev: std::collections::HashMap<SocketKey, (u64, u64)> = self
             .last
             .iter()
@@ -85,6 +93,12 @@ impl ConnectionTable {
             .collect();
         for row in rows.iter_mut() {
             if let Some((pin, pout)) = prev.get(&SocketKey::of(row)) {
+                // Skip the first pass after counters appear: the diff
+                // against a zero "previous" would show the connection's
+                // entire cumulative count as a one-tick rate spike.
+                if *pin == 0 && *pout == 0 && row.bytes_in + row.bytes_out > 0 {
+                    continue;
+                }
                 row.rate_in = rate_per_sec(*pin, row.bytes_in, dt);
                 row.rate_out = rate_per_sec(*pout, row.bytes_out, dt);
             }
@@ -137,6 +151,9 @@ unsafe fn enum_table(
     if hr != 0 && hr != 122 {
         return Err(ConnError(format!("table size hr=0x{hr:08x}")));
     }
+    if size < 4 {
+        return Err(ConnError("table size 0".into()));
+    }
     let mut buf = vec![0u8; size as usize];
     hr = fill(buf.as_mut_ptr() as *mut _, &mut size);
     if hr != 0 {
@@ -145,28 +162,45 @@ unsafe fn enum_table(
     Ok(buf)
 }
 
-fn read_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+/// Read `num` fixed-size rows out of an owner-module table buffer.
+///
+/// `T` is the real row type (e.g. `MIB_TCPROW_OWNER_MODULE`); the buffer
+/// is `[u32 num; T rows[num]]` with possible tail padding, so both the
+/// stride and the row pointer come from `size_of::<T>()` — never from a
+/// hand-counted offset.
+unsafe fn rows_of<T: Copy>(buf: &[u8]) -> Vec<T> {
+    if buf.len() < 4 {
+        return Vec::new();
+    }
+    let num = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+    let stride = std::mem::size_of::<T>();
+    // MIB_*TABLE_OWNER_MODULE layout: dwNumEntries(u32) then the row
+    // array aligned to the row type's alignment (8 for these rows) —
+    // i.e. rows begin at offset 8 (4 header + 4 padding), not 4.
+    let align = std::mem::align_of::<T>();
+    // Round the 4-byte header up to the row alignment (8 for these
+    // rows): rows begin at offset 8 (4 header + 4 padding), not 4.
+    let base_off = (4 + align - 1) & !(align - 1);
+    if buf.len() < base_off {
+        return Vec::new();
+    }
+    let avail = buf[base_off..].len() / stride;
+    let n = num.min(avail); // never trust the header past the buffer
+                            // Copy rows out of the buffer instead of forming references at
+                            // potentially-unaligned offsets; copy_nonoverlapping handles
+                            // unaligned source reads safely and returns owned rows.
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut tmp = std::mem::MaybeUninit::<T>::zeroed();
+        std::ptr::copy_nonoverlapping(
+            buf.as_ptr().add(base_off + i * stride) as *const T,
+            tmp.as_mut_ptr(),
+            1,
+        );
+        out.push(tmp.assume_init());
+    }
+    out
 }
-
-fn read_i64(b: &[u8], off: usize) -> i64 {
-    i64::from_le_bytes(b[off..off + 8].try_into().unwrap())
-}
-
-/// Layout (all little-endian): DWORD num; rows[num] where a row is
-/// { state(4) localAddr(4) localPort(4) remoteAddr(4) remotePort(4)
-///   pid(4) createTs(8) module(64) } = 88 bytes.
-const TCP4_ROW: usize = 88;
-
-/// TCP6 row: local(16) scope(4) port(4) remote(16) scope(4) port(4)
-/// state(4) pid(4) ts(8) module(64) = 112.
-const TCP6_ROW: usize = 112;
-
-/// UDP4 row: localAddr(4) port(4) pid(4) ts(8) module(64) = 80.
-const UDP4_ROW: usize = 80;
-
-/// UDP6 row: local(16) scope(4) port(4) pid(4) ts(8) module(64) = 96.
-const UDP6_ROW: usize = 96;
 
 unsafe fn enumerate_sockets(
     stats_enabled: &mut HashSet<SocketKey>,
@@ -175,288 +209,308 @@ unsafe fn enumerate_sockets(
         GetExtendedTcpTable, GetExtendedUdpTable,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    // TCP_TABLE_OWNER_MODULE_ALL = 8, UDP_TABLE_OWNER_MODULE = 2: the row
+    // types above match exactly these table classes.
     let mut rows: Vec<ConnectionInfo> = Vec::new();
 
-    let tcp4 = enum_table(|buf, size| GetExtendedTcpTable(buf, size, 0, AF_INET as u32, 5, 0))?;
-    parse_tcp4(&tcp4, &mut rows, stats_enabled);
+    let tcp4 = enum_table(|buf, size| GetExtendedTcpTable(buf, size, 0, AF_INET as u32, 8, 0))?;
+    for r in rows_of::<MIB_TCPROW_OWNER_MODULE>(&tcp4) {
+        parse_tcp_row(
+            r.dwState,
+            IpAddr::V4(v4_from_net_order(r.dwLocalAddr)),
+            port_from_mib(r.dwLocalPort),
+            IpAddr::V4(v4_from_net_order(r.dwRemoteAddr)),
+            port_from_mib(r.dwRemotePort),
+            r.dwOwningPid,
+            filetime_to_unix_ms(r.liCreateTimestamp),
+            None,
+            stats_enabled,
+            &mut rows,
+        );
+    }
 
-    let tcp6 = enum_table(|buf, size| GetExtendedTcpTable(buf, size, 0, AF_INET6 as u32, 5, 0))?;
-    parse_tcp6(&tcp6, &mut rows, stats_enabled);
+    let tcp6 = enum_table(|buf, size| GetExtendedTcpTable(buf, size, 0, AF_INET6 as u32, 8, 0))?;
+    for r in rows_of::<MIB_TCP6ROW_OWNER_MODULE>(&tcp6) {
+        parse_tcp_row(
+            r.dwState,
+            IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+            port_from_mib(r.dwLocalPort),
+            IpAddr::V6(Ipv6Addr::from(r.ucRemoteAddr)),
+            port_from_mib(r.dwRemotePort),
+            r.dwOwningPid,
+            filetime_to_unix_ms(r.liCreateTimestamp),
+            Some((r.dwLocalScopeId, r.dwRemoteScopeId)),
+            stats_enabled,
+            &mut rows,
+        );
+    }
 
     let udp4 = enum_table(|buf, size| GetExtendedUdpTable(buf, size, 0, AF_INET as u32, 2, 0))?;
-    parse_udp4(&udp4, &mut rows);
+    for r in rows_of::<MIB_UDPROW_OWNER_MODULE>(&udp4) {
+        rows.push(udp_row(
+            IpAddr::V4(v4_from_net_order(r.dwLocalAddr)),
+            port_from_mib(r.dwLocalPort),
+            r.dwOwningPid,
+            filetime_to_unix_ms(r.liCreateTimestamp),
+        ));
+    }
 
     let udp6 = enum_table(|buf, size| GetExtendedUdpTable(buf, size, 0, AF_INET6 as u32, 2, 0))?;
-    parse_udp6(&udp6, &mut rows);
-
+    for r in rows_of::<MIB_UDP6ROW_OWNER_MODULE>(&udp6) {
+        rows.push(udp_row(
+            IpAddr::V6(Ipv6Addr::from(r.ucLocalAddr)),
+            port_from_mib(r.dwLocalPort),
+            r.dwOwningPid,
+            filetime_to_unix_ms(r.liCreateTimestamp),
+        ));
+    }
     Ok(rows)
+}
+
+fn udp_row(local: IpAddr, lport: u16, pid: u32, ts: i64) -> ConnectionInfo {
+    ConnectionInfo {
+        local_addr: local,
+        local_port: lport,
+        remote_addr: match local {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        },
+        remote_port: 0,
+        proto: Proto::Udp,
+        state: ConnState::Bound,
+        pid,
+        app_id: String::new(),
+        bytes_in: 0,
+        bytes_out: 0,
+        rate_in: 0.0,
+        rate_out: 0.0,
+        first_seen: ts,
+    }
+}
+
+/// One TCP row (v4 or v6 unified) → ConnectionInfo with EStats counters.
+/// `v6_scope` carries the (local, remote) IPv6 scope ids from the
+/// enumerated row — needed to rebuild a MIB_TCP6ROW the EStats API can
+/// actually find for link-local connections.
+#[allow(clippy::too_many_arguments)]
+fn parse_tcp_row(
+    state: u32,
+    local: IpAddr,
+    lport: u16,
+    remote: IpAddr,
+    rport: u16,
+    pid: u32,
+    ts: i64,
+    v6_scope: Option<(u32, u32)>,
+    stats_enabled: &mut HashSet<SocketKey>,
+    rows: &mut Vec<ConnectionInfo>,
+) {
+    let mut conn = ConnectionInfo {
+        local_addr: local,
+        local_port: lport,
+        remote_addr: remote,
+        remote_port: rport,
+        proto: Proto::Tcp,
+        state: ConnState::from_mib(state),
+        pid,
+        app_id: String::new(),
+        bytes_in: 0,
+        bytes_out: 0,
+        rate_in: 0.0,
+        rate_out: 0.0,
+        first_seen: ts,
+    };
+    // Real byte counters for established-ish TCP traffic. LISTEN/Closed/
+    // DeleteTcb states never have a per-connection TCB: enabling stats
+    // there just burns a failing syscall every pass forever.
+    if (3..=11).contains(&state) {
+        let key = SocketKey::of(&conn);
+        let (bin, bout) = unsafe { tcp_estats_bytes(&conn, v6_scope, stats_enabled, &key) };
+        conn.bytes_in = bin;
+        conn.bytes_out = bout;
+    }
+    rows.push(conn);
 }
 
 /// Cumulative TCP byte counters via the per-connection stats API.
 /// `known` tracks the sockets whose collection was already enabled.
+///
+/// The row is rebuilt as a plain `MIB_TCPROW_LH`/`MIB_TCP6ROW` from the
+/// parsed fields — exactly the shape the EStats API expects for that
+/// connection.
 unsafe fn tcp_estats_bytes(
-    row_ptr: *const std::ffi::c_void,
-    v6: bool,
+    conn: &ConnectionInfo,
+    v6_scope: Option<(u32, u32)>,
+    known: &mut HashSet<SocketKey>,
+    key: &SocketKey,
+) -> (u64, u64) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE;
+    let v6 = conn.local_addr.is_ipv6();
+    let mib_state = conn.state.mib_code();
+    if v6 {
+        let mut row: MIB_TCP6ROW = std::mem::zeroed();
+        row.State = mib_state as MIB_TCP_STATE;
+        row.LocalAddr = in6_addr(conn.local_addr);
+        row.dwLocalPort = to_mib_port(conn.local_port);
+        row.RemoteAddr = in6_addr(conn.remote_addr);
+        row.dwRemotePort = to_mib_port(conn.remote_port);
+        // Scope ids matter for link-local (fe80::) connections: without
+        // them the rebuilt row does not identify the real connection and
+        // the EStats lookup fails.
+        if let Some((ls, rs)) = v6_scope {
+            row.dwLocalScopeId = ls;
+            row.dwRemoteScopeId = rs;
+        }
+        tcp_estats_v6(&row, known, key)
+    } else {
+        let row = MIB_TCPROW_LH {
+            Anonymous: MIB_TCPROW_LH_0 { dwState: mib_state },
+            dwLocalAddr: to_mib_v4(conn.local_addr),
+            dwLocalPort: to_mib_port(conn.local_port),
+            dwRemoteAddr: to_mib_v4(conn.remote_addr),
+            dwRemotePort: to_mib_port(conn.remote_port),
+        };
+        tcp_estats_v4(&row, known, key)
+    }
+}
+
+/// V4 branch of the EStats counter read (see `tcp_estats_bytes`).
+unsafe fn tcp_estats_v4(
+    row: &MIB_TCPROW_LH,
     known: &mut HashSet<SocketKey>,
     key: &SocketKey,
 ) -> (u64, u64) {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats,
-        SetPerTcpConnectionEStats, TCP_ESTATS_DATA_ROD_v0, TCP_ESTATS_DATA_RW_v0,
-        TcpConnectionEstatsData,
+        GetPerTcpConnectionEStats, SetPerTcpConnectionEStats, TCP_ESTATS_DATA_ROD_v0,
+        TCP_ESTATS_DATA_RW_v0, TcpConnectionEstatsData,
     };
     if !known.contains(key) {
         let rw = TCP_ESTATS_DATA_RW_v0 {
             EnableCollection: 1,
         };
-        let hr = if v6 {
-            SetPerTcp6ConnectionEStats(
-                row_ptr as *const _,
-                TcpConnectionEstatsData,
-                &rw as *const _ as *const u8,
-                0,
-                std::mem::size_of::<TCP_ESTATS_DATA_RW_v0>() as u32,
-                0,
-            )
-        } else {
-            SetPerTcpConnectionEStats(
-                row_ptr as *const _,
-                TcpConnectionEstatsData,
-                &rw as *const _ as *const u8,
-                0,
-                std::mem::size_of::<TCP_ESTATS_DATA_RW_v0>() as u32,
-                0,
-            )
-        };
+        let hr = SetPerTcpConnectionEStats(
+            row,
+            TcpConnectionEstatsData,
+            &rw as *const _ as *const u8,
+            0,
+            std::mem::size_of::<TCP_ESTATS_DATA_RW_v0>() as u32,
+            0,
+        );
         if hr == 0 {
             known.insert(key.clone());
         }
         return (0, 0);
     }
     let mut rod: TCP_ESTATS_DATA_ROD_v0 = std::mem::zeroed();
-    let hr = if v6 {
-        GetPerTcp6ConnectionEStats(
-            row_ptr as *const _,
-            TcpConnectionEstatsData,
-            std::ptr::null_mut(),
-            0,
-            0,
-            std::ptr::null_mut(),
-            0,
-            0,
-            &mut rod as *mut _ as *mut u8,
-            0,
-            std::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32,
-        )
-    } else {
-        GetPerTcpConnectionEStats(
-            row_ptr as *const _,
-            TcpConnectionEstatsData,
-            std::ptr::null_mut(),
-            0,
-            0,
-            std::ptr::null_mut(),
-            0,
-            0,
-            &mut rod as *mut _ as *mut u8,
-            0,
-            std::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32,
-        )
-    };
+    let hr = GetPerTcpConnectionEStats(
+        row,
+        TcpConnectionEstatsData,
+        std::ptr::null_mut(),
+        0,
+        0,
+        std::ptr::null_mut(),
+        0,
+        0,
+        &mut rod as *mut _ as *mut u8,
+        0,
+        std::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32,
+    );
     if hr != 0 {
         return (0, 0);
     }
     (rod.DataBytesIn, rod.DataBytesOut)
 }
 
-fn parse_tcp4(buf: &[u8], rows: &mut Vec<ConnectionInfo>, known: &mut HashSet<SocketKey>) {
-    if buf.len() < 4 {
-        return;
-    }
-    let num = read_u32(buf, 0) as usize;
-    let mut off = 4;
-    for _ in 0..num {
-        if off + TCP4_ROW > buf.len() {
-            break;
-        }
-        let state = read_u32(buf, off);
-        let local = read_u32(buf, off + 4);
-        let lport = read_u32(buf, off + 8);
-        let remote = read_u32(buf, off + 12);
-        let rport = read_u32(buf, off + 16);
-        let pid = read_u32(buf, off + 20);
-        let ts = read_i64(buf, off + 24);
-        let mut conn = ConnectionInfo {
-            local_addr: IpAddr::V4(v4_from_net_order(local)),
-            local_port: port_from_mib(lport),
-            remote_addr: IpAddr::V4(v4_from_net_order(remote)),
-            remote_port: port_from_mib(rport),
-            proto: Proto::Tcp,
-            state: ConnState::from_mib(state),
-            pid,
-            app_id: String::new(),
-            bytes_in: 0,
-            bytes_out: 0,
-            rate_in: 0.0,
-            rate_out: 0.0,
-            first_seen: ts,
+/// V6 branch of the EStats counter read (see `tcp_estats_bytes`).
+unsafe fn tcp_estats_v6(
+    row: &windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW,
+    known: &mut HashSet<SocketKey>,
+    key: &SocketKey,
+) -> (u64, u64) {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetPerTcp6ConnectionEStats, SetPerTcp6ConnectionEStats, TCP_ESTATS_DATA_ROD_v0,
+        TCP_ESTATS_DATA_RW_v0, TcpConnectionEstatsData,
+    };
+    if !known.contains(key) {
+        let rw = TCP_ESTATS_DATA_RW_v0 {
+            EnableCollection: 1,
         };
-        // Real byte counters for established-ish TCP traffic.
-        if state >= 1 && state <= 12 {
-            let row = MIB_TCPROW_LH {
-                Anonymous: MIB_TCPROW_LH_0 { dwState: state },
-                dwLocalAddr: local,
-                dwLocalPort: lport,
-                dwRemoteAddr: remote,
-                dwRemotePort: rport,
-            };
-            let key = SocketKey::of(&conn);
-            let (bin, bout) = unsafe {
-                tcp_estats_bytes(
-                    &row as *const _ as *const std::ffi::c_void,
-                    false,
-                    known,
-                    &key,
-                )
-            };
-            conn.bytes_in = bin;
-            conn.bytes_out = bout;
+        let hr = SetPerTcp6ConnectionEStats(
+            row,
+            TcpConnectionEstatsData,
+            &rw as *const _ as *const u8,
+            0,
+            std::mem::size_of::<TCP_ESTATS_DATA_RW_v0>() as u32,
+            0,
+        );
+        if hr == 0 {
+            known.insert(key.clone());
         }
-        rows.push(conn);
-        off += TCP4_ROW;
+        return (0, 0);
+    }
+    let mut rod: TCP_ESTATS_DATA_ROD_v0 = std::mem::zeroed();
+    let hr = GetPerTcp6ConnectionEStats(
+        row,
+        TcpConnectionEstatsData,
+        std::ptr::null_mut(),
+        0,
+        0,
+        std::ptr::null_mut(),
+        0,
+        0,
+        &mut rod as *mut _ as *mut u8,
+        0,
+        std::mem::size_of::<TCP_ESTATS_DATA_ROD_v0>() as u32,
+    );
+    if hr != 0 {
+        return (0, 0);
+    }
+    (rod.DataBytesIn, rod.DataBytesOut)
+}
+
+/// Ipv4Addr → MIB dword (big-endian bytes in a little-endian dword).
+fn to_mib_v4(a: IpAddr) -> u32 {
+    match a {
+        IpAddr::V4(v) => u32::from(v).swap_bytes(),
+        _ => 0,
     }
 }
 
-fn parse_tcp6(buf: &[u8], rows: &mut Vec<ConnectionInfo>, known: &mut HashSet<SocketKey>) {
-    if buf.len() < 4 {
-        return;
-    }
-    let num = read_u32(buf, 0) as usize;
-    let mut off = 4;
-    for _ in 0..num {
-        if off + TCP6_ROW > buf.len() {
-            break;
-        }
-        let local: [u8; 16] = buf[off..off + 16].try_into().unwrap();
-        let lscope = read_u32(buf, off + 16);
-        let lport = read_u32(buf, off + 20);
-        let remote: [u8; 16] = buf[off + 24..off + 40].try_into().unwrap();
-        let rscope = read_u32(buf, off + 40);
-        let rport = read_u32(buf, off + 44);
-        let state = read_u32(buf, off + 48);
-        let pid = read_u32(buf, off + 52);
-        let ts = read_i64(buf, off + 56);
-        let mut conn = ConnectionInfo {
-            local_addr: IpAddr::V6(Ipv6Addr::from(local)),
-            local_port: port_from_mib(lport),
-            remote_addr: IpAddr::V6(Ipv6Addr::from(remote)),
-            remote_port: port_from_mib(rport),
-            proto: Proto::Tcp,
-            state: ConnState::from_mib(state),
-            pid,
-            app_id: String::new(),
-            bytes_in: 0,
-            bytes_out: 0,
-            rate_in: 0.0,
-            rate_out: 0.0,
-            first_seen: ts,
-        };
-        if state >= 1 && state <= 12 {
-            let mut row: MIB_TCP6ROW = unsafe { std::mem::zeroed() };
-            row.State = state as MIB_TCP_STATE;
-            row.LocalAddr = in6_addr(local);
-            row.dwLocalScopeId = lscope;
-            row.dwLocalPort = lport;
-            row.RemoteAddr = in6_addr(remote);
-            row.dwRemoteScopeId = rscope;
-            row.dwRemotePort = rport;
-            let key = SocketKey::of(&conn);
-            let (bin, bout) = unsafe {
-                tcp_estats_bytes(
-                    &row as *const _ as *const std::ffi::c_void,
-                    true,
-                    known,
-                    &key,
-                )
-            };
-            conn.bytes_in = bin;
-            conn.bytes_out = bout;
-        }
-        rows.push(conn);
-        off += TCP6_ROW;
-    }
+/// Port → MIB dword: big-endian (network order) in the LOW 16 bits,
+/// e.g. 443 (0x01BB) → 0x0000BB01. Mirrors `port_from_mib`.
+fn to_mib_port(p: u16) -> u32 {
+    u32::from(p.swap_bytes())
 }
 
-fn in6_addr(bytes: [u8; 16]) -> windows_sys::Win32::Networking::WinSock::IN6_ADDR {
-    let mut a: windows_sys::Win32::Networking::WinSock::IN6_ADDR = unsafe { std::mem::zeroed() };
-    a.u.Byte = bytes;
-    a
+/// liCreateTimestamp is a FILETIME (100ns since 1601-01-01); the row
+/// contract is unix milliseconds. 0 (unknown) maps to 0.
+fn filetime_to_unix_ms(ticks: i64) -> i64 {
+    if ticks <= 0 {
+        return 0;
+    }
+    const MS_FROM_1601_TO_1970: i64 = 11_644_473_600_000;
+    let ms = ticks / 10_000 - MS_FROM_1601_TO_1970;
+    ms.max(0)
 }
 
-fn parse_udp4(buf: &[u8], rows: &mut Vec<ConnectionInfo>) {
-    if buf.len() < 4 {
-        return;
+#[cfg(test)]
+#[test]
+fn to_mib_port_roundtrip() {
+    // port_from_mib(to_mib_port(p)) == p for every port shape.
+    for p in [0u16, 53, 443, 80, 65535] {
+        assert_eq!(port_from_mib(to_mib_port(p)), p, "port {p}");
     }
-    let num = read_u32(buf, 0) as usize;
-    let mut off = 4;
-    for _ in 0..num {
-        if off + UDP4_ROW > buf.len() {
-            break;
-        }
-        let local = read_u32(buf, off);
-        let lport = read_u32(buf, off + 4);
-        let pid = read_u32(buf, off + 8);
-        let ts = read_i64(buf, off + 12);
-        rows.push(ConnectionInfo {
-            local_addr: IpAddr::V4(v4_from_net_order(local)),
-            local_port: port_from_mib(lport),
-            remote_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            remote_port: 0,
-            proto: Proto::Udp,
-            state: ConnState::Bound,
-            pid,
-            app_id: String::new(),
-            bytes_in: 0,
-            bytes_out: 0,
-            rate_in: 0.0,
-            rate_out: 0.0,
-            first_seen: ts,
-        });
-        off += UDP4_ROW;
-    }
+    assert_eq!(to_mib_port(443), 0x0000_BB01);
 }
 
-fn parse_udp6(buf: &[u8], rows: &mut Vec<ConnectionInfo>) {
-    if buf.len() < 4 {
-        return;
+fn in6_addr(a: IpAddr) -> windows_sys::Win32::Networking::WinSock::IN6_ADDR {
+    let mut s: windows_sys::Win32::Networking::WinSock::IN6_ADDR = unsafe { std::mem::zeroed() };
+    if let IpAddr::V6(v6) = a {
+        s.u.Byte = v6.octets();
     }
-    let num = read_u32(buf, 0) as usize;
-    let mut off = 4;
-    for _ in 0..num {
-        if off + UDP6_ROW > buf.len() {
-            break;
-        }
-        let local: [u8; 16] = buf[off..off + 16].try_into().unwrap();
-        let lport = read_u32(buf, off + 16);
-        let pid = read_u32(buf, off + 20);
-        let ts = read_i64(buf, off + 24);
-        rows.push(ConnectionInfo {
-            local_addr: IpAddr::V6(Ipv6Addr::from(local)),
-            local_port: port_from_mib(lport),
-            remote_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            remote_port: 0,
-            proto: Proto::Udp,
-            state: ConnState::Bound,
-            pid,
-            app_id: String::new(),
-            bytes_in: 0,
-            bytes_out: 0,
-            rate_in: 0.0,
-            rate_out: 0.0,
-            first_seen: ts,
-        });
-        off += UDP6_ROW;
-    }
+    s
 }
 
 #[cfg(test)]
@@ -478,28 +532,45 @@ mod tests {
     }
 
     #[test]
-    fn parse_tcp4_layout() {
-        let mut buf: Vec<u8> = vec![0; 4 + TCP4_ROW];
-        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-        let row_off = 4;
-        buf[row_off..row_off + 4].copy_from_slice(&5u32.to_le_bytes()); // ESTABLISHED
-                                                                        // 127.0.0.1 network order = 7F 00 00 01 → LE dword 0x0100_007f
-        buf[row_off + 4..row_off + 8].copy_from_slice(&0x0100_007fu32.to_le_bytes());
-        buf[row_off + 8..row_off + 12].copy_from_slice(&0xBB01u32.to_le_bytes()); // port 443
-        buf[row_off + 12..row_off + 16].copy_from_slice(&0x0101_0101u32.to_le_bytes());
-        buf[row_off + 16..row_off + 20].copy_from_slice(&0xBB01u32.to_le_bytes());
-        buf[row_off + 20..row_off + 24].copy_from_slice(&4242u32.to_le_bytes());
-        let mut rows = Vec::new();
-        let mut known = HashSet::new();
-        // tcp_estats_bytes is a real FFI call; on the test host (Linux CI
-        // never runs this file, Windows dev boxes do) it is safe: Set/Get
-        // fail with an error code and we keep zeros.
-        parse_tcp4(&buf, &mut rows, &mut known);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].local_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert_eq!(rows[0].local_port, 443);
-        assert_eq!(rows[0].remote_port, 443);
-        assert_eq!(rows[0].pid, 4242);
-        assert_eq!(rows[0].state, ConnState::Established);
+    fn row_sizes_match_windows_abi() {
+        // The fixed-size real row types: stride comes from the compiler,
+        // but pin the values so a crate upgrade that changes layout
+        // fails loudly here instead of misparsing tables at runtime.
+        assert_eq!(std::mem::size_of::<MIB_TCPROW_OWNER_MODULE>(), 160);
+        assert_eq!(std::mem::size_of::<MIB_TCP6ROW_OWNER_MODULE>(), 192);
+        assert_eq!(
+            std::mem::size_of::<MIB_UDPROW_OWNER_MODULE>(),
+            160,
+            "MIB_UDPROW_OWNER_MODULE has a 4-byte flags union before the module array"
+        );
+        assert_eq!(std::mem::size_of::<MIB_UDP6ROW_OWNER_MODULE>(), 176);
+    }
+
+    #[test]
+    fn rows_of_respects_buffer_end() {
+        // Header says 3 rows but the buffer only holds 1 → must yield 1.
+        // Rows begin at offset 8 (align-rounded header), so one row needs
+        // 8 + row bytes; a 4 + row buffer holds zero rows.
+        let row = std::mem::size_of::<MIB_TCPROW_OWNER_MODULE>();
+        let mut buf = vec![0u8; 8 + row];
+        buf[0..4].copy_from_slice(&3u32.to_le_bytes());
+        let got = unsafe { rows_of::<MIB_TCPROW_OWNER_MODULE>(&buf) };
+        assert_eq!(got.len(), 1);
+        // And a buffer too small for any row yields none (no panic).
+        let short = vec![0u8; 4 + row];
+        assert_eq!(
+            unsafe { rows_of::<MIB_TCPROW_OWNER_MODULE>(&short) }.len(),
+            0
+        );
+    }
+
+    #[test]
+    fn filetime_to_unix_ms_matches_epoch() {
+        // 2026-12-10T00:00:00Z = 1796860800 s = 1796860800000 ms; ticks
+        // = (ms + 11644473600000) * 10000.
+        let ticks = (1_796_860_800_000i64 + 11_644_473_600_000) * 10_000;
+        assert_eq!(filetime_to_unix_ms(ticks), 1_796_860_800_000);
+        assert_eq!(filetime_to_unix_ms(0), 0);
+        assert_eq!(filetime_to_unix_ms(-5), 0);
     }
 }

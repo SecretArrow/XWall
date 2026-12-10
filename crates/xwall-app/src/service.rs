@@ -256,9 +256,36 @@ impl AppService {
 
     /// (Re)create every filter from the settings + databases. Full wipe
     /// and rebuild, so the engine always mirrors the profile exactly.
+    /// Wrapped in a WFP transaction: a mid-rebuild failure aborts back to
+    /// a clean slate instead of leaving a half-applied state (default-deny
+    /// present, permits missing = machine-wide outage).
     pub fn apply_all_filters(&self) -> Result<()> {
         self.engine.reset_filters()?;
+        self.engine.txn_begin()?;
+        let result = self.apply_all_filters_inner();
+        match result {
+            Ok(()) => match self.engine.txn_commit() {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = self.engine.txn_abort();
+                    Err(e.into())
+                }
+            },
+            Err(e) => {
+                let _ = self.engine.txn_abort();
+                // Rebuild failed: leave a clean slate so no half-applied
+                // filter set (e.g. default-deny without permits) survives.
+                if let Err(e2) = self.engine.reset_filters() {
+                    self.note_error(&e2.to_string());
+                }
+                self.note_error(&e.to_string());
+                Err(e)
+            }
+        }
+    }
 
+    /// The actual filter creation, run inside the caller's transaction.
+    fn apply_all_filters_inner(&self) -> Result<()> {
         let s = self.settings.lock().unwrap().clone();
         if s.block_outbound || s.block_inbound {
             self.engine.add_default_deny(
@@ -273,19 +300,30 @@ impl AppService {
                 .add_loopback_permit("#loopback", "XWall allow loopback")?;
         }
 
-        // Apps: one filter per app with a user decision.
+        // Apps: one filter per app with a user decision. Apps whose exe
+        // cannot be resolved to an app-id blob are skipped (and noted):
+        // without the blob the filter would be a blanket all-process
+        // allow/block, which must never happen silently.
         let apps: Vec<AppEntry> = self.apps.lock().unwrap().iter().cloned().collect();
         for a in apps.iter().filter(|a| a.enabled || a.silent) {
-            let blob = WfpEngine::app_id_blob(&a.id).unwrap_or_default();
-            let _ = self.engine.remove_owner_filters(&a.id);
-            self.engine
-                .add_app_filter(&a.id, &a.name, a.enabled, &blob)?;
+            match WfpEngine::app_id_blob(&a.id) {
+                Ok(blob) => {
+                    let _ = self.engine.remove_owner_filters(&a.id);
+                    self.engine
+                        .add_app_filter(&a.id, &a.name, a.enabled, &blob)?;
+                }
+                Err(e) => {
+                    self.note_error(&format!("app {} filter skipped: {e}", a.name));
+                }
+            }
         }
 
         // Rules: one filter per parsed part per applicable layer.
         let rules = self.rules.lock().unwrap().clone();
         for r in rules.iter().filter(|r| r.enabled) {
-            self.apply_rule(r)?;
+            if let Err(e) = self.apply_rule(r) {
+                self.note_error(&e.to_string());
+            }
         }
         Ok(())
     }
@@ -354,9 +392,33 @@ impl AppService {
                     .ok_or_else(|| ServiceError::NotFound(app_id.into()))?;
                 (a.name.clone(), a.enabled)
             };
-            let _ = self.engine.remove_owner_filters(app_id)?;
-            let blob = WfpEngine::app_id_blob(app_id).unwrap_or_default();
-            self.engine.add_app_filter(app_id, &name, enabled, &blob)?;
+            if let Err(e) = self.engine.remove_owner_filters(app_id) {
+                self.note_error(&e.to_string());
+            }
+            match WfpEngine::app_id_blob(app_id) {
+                Ok(blob) => {
+                    if let Err(e) = self.engine.add_app_filter(app_id, &name, enabled, &blob) {
+                        // Engine failed: surface it AND roll the DB change
+                        // back so the in-memory state does not claim a
+                        // block the engine never installed (fail-open).
+                        self.note_error(&e.to_string());
+                        let mut apps = self.apps.lock().unwrap();
+                        if let Some(a) = apps.get_mut(app_id) {
+                            a.enabled = !enabled;
+                            if !enabled {
+                                a.silent = false;
+                            }
+                        }
+                        return Err(e.into());
+                    }
+                }
+                Err(e) => {
+                    // No app-id blob (exe deleted/locked?): a filter would
+                    // be blanket — skip it and keep the DB consistent with
+                    // the engine (no filter), noting the error.
+                    self.note_error(&format!("app {name} blob: {e}"));
+                }
+            }
         }
         self.save_profile();
         Ok(())
@@ -403,7 +465,9 @@ impl AppService {
             rules.retain(|r| r.name != name);
         }
         self.save_profile();
-        let _ = self.engine.remove_owner_filters(name);
+        if let Err(e) = self.engine.remove_owner_filters(name) {
+            self.note_error(&e.to_string());
+        }
         Ok(())
     }
 
@@ -429,12 +493,22 @@ impl AppService {
         };
         let (samples, pid_map) = self.collect_proc_samples(dt_ms);
 
-        // Map connection pids onto app ids and sum per-pid bytes.
+        // Map connection pids onto app ids and sum per-pid bytes. A pid
+        // that exited between the connection scan and the process scan
+        // falls back to the previous pid_map entry so its traffic stays
+        // attributed to the right app (instead of vanishing under "").
         let mut pid_bytes: HashMap<u32, (u64, u64)> = HashMap::new();
         let mut conns = conns;
         for c in conns.iter_mut() {
-            if let Some(id) = pid_map.get(&c.pid) {
-                c.app_id = id.clone();
+            if c.app_id.is_empty() {
+                if let Some(id) = pid_map.get(&c.pid) {
+                    c.app_id = id.clone();
+                } else {
+                    let prev = self.pid_map.lock().unwrap();
+                    if let Some(id) = prev.get(&c.pid) {
+                        c.app_id = id.clone();
+                    }
+                }
             }
             let e = pid_bytes.entry(c.pid).or_insert((0, 0));
             e.0 += c.bytes_in;
@@ -469,9 +543,8 @@ impl AppService {
         }
 
         // Events (engine net-event queue).
-        let new_events = self.watcher.lock().unwrap().drain();
-        if !new_events.is_empty() {
-            let mut resolved = new_events.clone();
+        let mut resolved = self.watcher.lock().unwrap().drain();
+        if !resolved.is_empty() {
             {
                 let apps = self.apps.lock().unwrap();
                 for ev in resolved.iter_mut() {
@@ -485,14 +558,17 @@ impl AppService {
                 }
             }
             let mut ev = self.events.lock().unwrap();
-            ev.extend(resolved);
+            ev.extend(resolved.clone());
             if ev.len() > 5000 {
                 let drain = ev.len() - 5000;
                 ev.drain(0..drain);
             }
-            self.events_seen.store(ev.len() as u64, Ordering::SeqCst);
             drop(ev);
-            let _ = self.append_log(&new_events);
+            // Log the RESOLVED rows (app names filled), not the raw
+            // callback copies whose app column is always empty.
+            if let Err(e) = self.append_log(&resolved) {
+                self.note_error(&format!("event log write failed: {e}"));
+            }
         }
 
         // Fold per-process + per-connection stats into the app db.
@@ -515,6 +591,13 @@ impl AppService {
             .lock()
             .unwrap()
             .update(samples, now as u64, cores);
+        {
+            // Prune sampler bookkeeping for processes that exited (they
+            // would otherwise grow forever and a reused pid would diff
+            // against a dead process's counters).
+            let pids: Vec<u32> = stats.iter().map(|(pid, _)| *pid).collect();
+            self.sampler.lock().unwrap().gone_pids(&pids);
+        }
         {
             let mut apps = self.apps.lock().unwrap();
             let pm = self.pid_map.lock().unwrap().clone();
@@ -553,11 +636,21 @@ impl AppService {
         self.history.lock().unwrap().push(&sys);
         *self.last_sys.lock().unwrap() = serde_sys.clone();
 
-        // Timers: expire app timers whose time has come.
+        // Timers: expire app timers whose time has come. Clearing the
+        // timer in the same pass stops `expired_timers` from returning
+        // the app again on EVERY subsequent tick (engine churn + a
+        // profile write per second, forever).
         let now_s = now / 1000;
         let expired: Vec<String> = {
-            let apps = self.apps.lock().unwrap();
+            let mut apps = self.apps.lock().unwrap();
             apps.expired_timers(now_s)
+                .into_iter()
+                .inspect(|id| {
+                    if let Some(a) = apps.get_mut(id) {
+                        a.timer_until = None;
+                    }
+                })
+                .collect()
         };
         for id in expired {
             let _ = self.set_app_enabled(&id, false);
@@ -568,10 +661,19 @@ impl AppService {
 
     /// Refresh the persistent process sampler; returns samples plus the
     /// pid → canonical exe path map.
-    fn collect_proc_samples(&self, dt_ms: u64) -> (Vec<ProcSample>, HashMap<u32, String>) {
+    ///
+    /// CPU: sysinfo's `cpu_usage()` is ALREADY a per-refresh-window
+    /// percentage — feeding it through the sampler's cumulative-tick
+    /// differ would show steady processes as 0%. It is used directly
+    /// (normalized by core count for a system-wide figure).
+    fn collect_proc_samples(&self, _dt_ms: u64) -> (Vec<ProcSample>, HashMap<u32, String>) {
         let mut out = Vec::new();
         let mut map = HashMap::new();
         if self.live_stats.load(Ordering::SeqCst) {
+            let cores = {
+                let sys = self.sysinfo.lock().unwrap();
+                sys.cpus().len().max(1)
+            };
             let mut sys = self.sysinfo.lock().unwrap();
             sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
             for (pid, proc) in sys.processes() {
@@ -587,12 +689,16 @@ impl AppService {
                 out.push(ProcSample {
                     pid: pid.as_u32(),
                     name: proc.name().to_string_lossy().to_string(),
-                    cpu_ticks: (proc.cpu_usage() as f64 / 100.0 * dt_ms as f64) as u64,
+                    // sysinfo's windowed CPU% used directly (see doc).
+                    cpu_ticks: 0,
+                    cpu_percent: proc.cpu_usage() / cores as f32,
                     memory: proc.memory(),
-                    disk_read: 0,
-                    disk_written: 0,
-                    disk_read_rate: du.read_bytes as f64 * 1000.0 / dt_ms.max(1) as f64,
-                    disk_write_rate: du.written_bytes as f64 * 1000.0 / dt_ms.max(1) as f64,
+                    disk_read: du.read_bytes,
+                    disk_written: du.written_bytes,
+                    // Rates are diffed against the previous sample in the
+                    // sampler (sysinfo counters are cumulative since start).
+                    disk_read_rate: 0.0,
+                    disk_write_rate: 0.0,
                     bytes_in: 0,
                     bytes_out: 0,
                 });
@@ -624,15 +730,17 @@ impl AppService {
             let _ = writeln!(
                 f,
                 "{},{},{},{},{},{},{}",
-                chrono::DateTime::from_timestamp_millis(e.ts)
-                    .map(|d| d.to_rfc3339())
-                    .unwrap_or_default(),
-                e.app_name,
-                e.remote_addr,
+                csv_field(
+                    &chrono::DateTime::from_timestamp_millis(e.ts)
+                        .map(|d| d.to_rfc3339())
+                        .unwrap_or_default()
+                ),
+                csv_field(&e.app_name),
+                csv_field(&e.remote_addr.to_string()),
                 e.remote_port,
                 e.proto.as_str(),
                 e.allowed,
-                e.filter_name
+                csv_field(&e.filter_name)
             );
         }
         Ok(())
@@ -704,17 +812,18 @@ impl AppService {
                 let mut out = String::from(
                     "proto,local,remote,state,pid,app,bytes_in,bytes_out,rate_in,rate_out\n",
                 );
-                for c in self.last_conns.lock().unwrap().iter() {
+                let rows = self.last_conns.lock().unwrap().clone();
+                for c in &rows {
                     let local = format!("{}:{}", c.local_addr, c.local_port);
                     let remote = format!("{}:{}", c.remote_addr, c.remote_port);
                     out.push_str(&format!(
                         "{},{},{},{},{},{},{},{},{:.0},{:.0}\n",
                         c.proto.as_str(),
-                        local,
-                        remote,
+                        csv_field(&local),
+                        csv_field(&remote),
                         c.state.as_str(),
                         c.pid,
-                        c.app_id,
+                        csv_field(&c.app_id),
                         c.bytes_in,
                         c.bytes_out,
                         c.rate_in,
@@ -725,18 +834,21 @@ impl AppService {
             }
             ("events", "csv") => {
                 let mut out = String::from("date,app,remote,port,protocol,allowed,filter\n");
-                for e in self.events.lock().unwrap().iter() {
+                let rows = self.events.lock().unwrap().clone();
+                for e in &rows {
                     out.push_str(&format!(
                         "{},{},{},{},{},{},{}\n",
-                        chrono::DateTime::from_timestamp_millis(e.ts)
-                            .map(|d| d.to_rfc3339())
-                            .unwrap_or_default(),
-                        e.app_name,
-                        e.remote_addr,
+                        csv_field(
+                            &chrono::DateTime::from_timestamp_millis(e.ts)
+                                .map(|d| d.to_rfc3339())
+                                .unwrap_or_default()
+                        ),
+                        csv_field(&e.app_name),
+                        csv_field(&e.remote_addr.to_string()),
                         e.remote_port,
                         e.proto.as_str(),
                         e.allowed,
-                        e.filter_name
+                        csv_field(&e.filter_name)
                     ));
                 }
                 out
@@ -745,18 +857,37 @@ impl AppService {
                 let mut out = String::from(
                     "app,allowed,cpu_percent,memory_bytes,rate_in,rate_out,total_in,total_out,sockets\n",
                 );
-                for a in self.apps.lock().unwrap().iter() {
+                let apps: Vec<_> = self.apps.lock().unwrap().iter().cloned().collect();
+                type AppsCsvRow = (String, bool, f32, u64, f64, f64, u64, u64, u32);
+                let mut rows: Vec<AppsCsvRow> = apps
+                    .iter()
+                    .map(|a| {
+                        (
+                            a.name.clone(),
+                            a.enabled,
+                            a.stats.cpu_percent,
+                            a.stats.memory_bytes,
+                            a.net.rate_in,
+                            a.net.rate_out,
+                            a.net.bytes_in_total,
+                            a.net.bytes_out_total,
+                            a.net.connections,
+                        )
+                    })
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                for (name, enabled, cpu, mem, ri, ro, ti, to, n) in rows.iter() {
                     out.push_str(&format!(
                         "{},{},{:.1},{},{:.0},{:.0},{},{},{}\n",
-                        a.name,
-                        a.enabled,
-                        a.stats.cpu_percent,
-                        a.stats.memory_bytes,
-                        a.net.rate_in,
-                        a.net.rate_out,
-                        a.net.bytes_in_total,
-                        a.net.bytes_out_total,
-                        a.net.connections
+                        csv_field(name),
+                        enabled,
+                        cpu,
+                        mem,
+                        ri,
+                        ro,
+                        ti,
+                        to,
+                        n
                     ));
                 }
                 out
@@ -801,14 +932,25 @@ impl AppService {
             }
             _ => return Err(ServiceError::NotFound(kind.into())),
         };
+        // BOM so Excel decodes UTF-8 (non-ASCII app names show correctly).
+        let content = if ext == "csv" {
+            format!("\u{feff}{content}")
+        } else {
+            content
+        };
         std::fs::write(&path, content).map_err(|e| ServiceError::Io(e.to_string()))?;
         Ok(path.to_string_lossy().to_string())
     }
 
     pub fn save_profile(&self) {
-        let apps = self.apps.lock().unwrap();
-        let rules = self.rules.lock().unwrap();
-        let p = Profile::from_state(&apps, &rules);
+        // Build the profile under the locks, then write to disk after
+        // dropping them: a slow disk write (AV scan, full disk) must not
+        // stall every command that wants the apps/rules locks.
+        let p = {
+            let apps = self.apps.lock().unwrap();
+            let rules = self.rules.lock().unwrap();
+            Profile::from_state(&apps, &rules)
+        };
         let _ = p.save(&self.profile_file());
     }
 
@@ -863,6 +1005,42 @@ fn file_name_of(path: &str) -> String {
         .to_string()
 }
 
+/// RFC 4180 field escaping for CSV export/log rows: quote a field that
+/// contains a comma, quote, CR/LF or leading/trailing space, and double
+/// embedded quotes. Without this a comma inside an app name silently
+/// shifts every following column.
+fn csv_field(s: &str) -> String {
+    let needs = s.contains(',')
+        || s.contains('"')
+        || s.contains('\n')
+        || s.contains('\r')
+        || s.starts_with(' ')
+        || s.ends_with(' ');
+    if !needs {
+        return s.to_string();
+    }
+    let escaped = s.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::csv_field;
+
+    #[test]
+    fn plain_fields_pass_through() {
+        assert_eq!(csv_field("1.1.1.1"), "1.1.1.1");
+        assert_eq!(csv_field("browser.exe"), "browser.exe");
+    }
+
+    #[test]
+    fn commas_and_quotes_are_escaped() {
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("line\nbreak"), "\"line\nbreak\"");
+    }
+}
+
 /// Profile file location. `XWALL_PROFILE_DIR` overrides the base
 /// directory (used by tests to isolate concurrent runs).
 fn profile_path() -> std::path::PathBuf {
@@ -899,44 +1077,47 @@ mod tests {
     }
 
     /// Exact wiring of one full rebuild on the simulator: default deny
-    /// (2 directions × 2 layers) + loopback (4 layers) + the 5 builtin
-    /// system rules (parts: 2+1+1+1+1) + one app permit.
+    /// (2 directions × 2 layers) + loopback (4 layers) + 5 builtin rules
+    /// counted per applicable layer (loopback 2 parts × 2 families = 4,
+    /// DNS/NTP/DHCP outbound = 2 each, ICMPv6 v6-any = 2) = 20.
     #[test]
     fn apply_all_filters_matches_expected_layout() {
         let svc = test_service();
         svc.bootstrap().unwrap();
         svc.set_filtering(true).unwrap();
         let base = svc.engine.filter_count();
-        assert_eq!(base, 4 + 4 + 6, "default-deny + loopback + builtin rules");
+        assert_eq!(base, 4 + 4 + 12, "default-deny + loopback + builtin rules");
 
-        // Allowing one app adds exactly one permit (sim: one entry).
+        // Allowing one app adds 4 permits (one per ALE layer — parity
+        // with the Windows engine).
         {
             let mut apps = svc.apps.lock().unwrap();
             let a = AppEntry::new("demo_app_101".into(), "Demo App".into(), AppKind::Regular);
             apps.upsert(a);
         }
         svc.set_app_enabled("demo_app_101", true).unwrap();
-        assert_eq!(svc.engine.filter_count(), base + 1);
+        assert_eq!(svc.engine.filter_count(), base + 4);
 
-        // Re-enabling the same app must not duplicate its filter.
+        // Re-enabling the same app must not duplicate its filters.
         svc.set_app_enabled("demo_app_101", true).unwrap();
-        assert_eq!(svc.engine.filter_count(), base + 1);
+        assert_eq!(svc.engine.filter_count(), base + 4);
 
-        // A scoped rule with 2 remote parts adds 2 filters.
+        // A scoped rule with 2 remote parts adds 2 filters (v4 layer only:
+        // both parts are v4 and no blob resolution exists on the sim).
         let mut r = Rule::new("scoped");
         r.rule_remote = "1.1.1.1:443;8.8.8.8".into();
         r.apps = vec!["demo_app_101".into()];
         svc.upsert_rule(r).unwrap();
-        assert_eq!(svc.engine.filter_count(), base + 3);
+        assert_eq!(svc.engine.filter_count(), base + 8);
         // Editing the rule replaces (not accumulates) its filters.
         let mut r2 = Rule::new("scoped");
         r2.rule_remote = "1.1.1.1".into();
         r2.apps = vec!["demo_app_101".into()];
         svc.upsert_rule(r2).unwrap();
-        assert_eq!(svc.engine.filter_count(), base + 2);
+        assert_eq!(svc.engine.filter_count(), base + 6);
         // Deleting removes them again.
         svc.delete_rule("scoped").unwrap();
-        assert_eq!(svc.engine.filter_count(), base + 1);
+        assert_eq!(svc.engine.filter_count(), base + 4);
         svc.set_filtering(false).unwrap();
         assert_eq!(svc.engine.filter_count(), 0);
     }
@@ -1033,6 +1214,8 @@ mod tests {
         svc.tick().unwrap();
         let p = svc.export("connections", "csv").unwrap();
         let content = std::fs::read_to_string(&p).unwrap();
+        // BOM (Excel UTF-8 marker) then the header.
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
         assert!(content.starts_with("proto,local,remote,state"));
         // Simulator demo traffic seeded on tick → 3 data rows.
         assert_eq!(content.lines().count(), 4, "header + 3 demo rows");

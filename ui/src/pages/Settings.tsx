@@ -72,7 +72,7 @@ export function SettingsPage({ onAction }: { onAction: (msg: string, kind?: "ok"
         <Toggle label="Play sound" value={s.notifications_sound} onChange={(v) => upd({ notifications_sound: v })} />
         <div className="setting-row">
           <div className="label">Timeout (seconds)</div>
-          <input type="number" value={s.notifications_timeout_sec} onChange={(e) => upd({ notifications_timeout_sec: Number(e.target.value) })} />
+          <input type="number" value={s.notifications_timeout_sec} onChange={(e) => upd({ notifications_timeout_sec: Number(e.target.value) || 0 })} />
         </div>
       </div>
 
@@ -84,14 +84,14 @@ export function SettingsPage({ onAction }: { onAction: (msg: string, kind?: "ok"
             <div className="label">Sample interval (ms)</div>
             <div className="hint">How often CPU/RAM/network counters refresh</div>
           </div>
-          <input type="number" value={s.stats_interval_ms} onChange={(e) => upd({ stats_interval_ms: Number(e.target.value) })} />
+          <input type="number" value={s.stats_interval_ms} onChange={(e) => upd({ stats_interval_ms: Number(e.target.value) || 1000 })} />
         </div>
         <div className="setting-row">
           <div>
             <div className="label">Chart history length</div>
             <div className="hint">Number of samples kept for live charts</div>
           </div>
-          <input type="number" value={s.stats_history_len} onChange={(e) => upd({ stats_history_len: Number(e.target.value) })} />
+          <input type="number" value={s.stats_history_len} onChange={(e) => upd({ stats_history_len: Number(e.target.value) || 120 })} />
         </div>
       </div>
 

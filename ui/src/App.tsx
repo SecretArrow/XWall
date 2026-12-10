@@ -52,22 +52,37 @@ export default function App() {
       const iv = setInterval(() => setSnap(demoDashboard()), 1000);
       return () => clearInterval(iv);
     }
-    getDashboard().then((s) => { setSnap(s); setConnected(true); }).catch(() => setSnap(demoDashboard()));
+    getDashboard().then((s) => { setSnap(s); setConnected(true); }).catch((e) => {
+      // A real backend failure must not be masked by fake "live" demo
+      // data in Tauri mode.
+      pushToast(`Backend unavailable: ${String(e)}`, "danger");
+      setSnap(demoDashboard());
+    });
     refreshStatus();
+    // Listener cleanup races the pending listen() promises: unlisten is
+    // still undefined when cleanup runs. Track disposal so the late
+    // resolution unregisters immediately instead of leaking.
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     let unlistenState: (() => void) | undefined;
     let unlistenError: (() => void) | undefined;
+    const keep = (u: () => void) => { if (disposed) { u(); } };
+    // The background loop already ran svc.tick() before emitting this
+    // event; calling tick() here would sample everything twice per
+    // interval (halved CPU-delta windows, doubled process-scan cost).
+    // A read-only snapshot pull is all the UI needs.
     listen("dashboard://tick", () => {
-      tick().then(setSnap).catch(() => {});
-    }).then((u) => { unlisten = u; });
+      getDashboard().then(setSnap).catch(() => {});
+    }).then((u) => { keep(u); unlisten = u; });
     listen("install_state_changed", () => {
-      tick().then(setSnap).catch(() => {});
+      getDashboard().then(setSnap).catch(() => {});
       refreshStatus();
-    }).then((u) => { unlistenState = u; });
+    }).then((u) => { keep(u); unlistenState = u; });
     listen("xwall://error", (e) => {
       pushToast(`Engine: ${String(e.payload)}`, "danger");
-    }).then((u) => { unlistenError = u; });
+    }).then((u) => { keep(u); unlistenError = u; });
     return () => {
+      disposed = true;
       unlisten?.();
       unlistenState?.();
       unlistenError?.();

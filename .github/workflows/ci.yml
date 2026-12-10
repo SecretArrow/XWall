@@ -34,8 +34,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -p xwall-core -p xwall-engine -p xwall-monitor -p xwall-app --all-targets -- -D warnings
-      - run: cargo test -p xwall-core -p xwall-engine -p xwall-monitor -p xwall-app
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
   windows-check:
     name: Windows target check
@@ -49,7 +49,19 @@ jobs:
       # Compile the windows-sys WFP binding against the real target so the
       # FFI surface cannot rot. The full Tauri build runs on windows-latest
       # below.
-      - run: cargo check -p xwall-core -p xwall-engine -p xwall-monitor -p xwall-app --target x86_64-pc-windows-msvc
+      - run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+
+  windows-test:
+    name: Engine tests (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The conntable/wfp tests (ABI size pins, port roundtrip, buffer
+      # bounds) only execute when compiled FOR windows — the ubuntu
+      # suite runs the simulator instead.
+      - run: cargo test -p xwall-engine -p xwall-core --locked
 
   ui:
     name: UI (tsc + vite build)

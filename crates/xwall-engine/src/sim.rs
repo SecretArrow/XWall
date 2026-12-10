@@ -69,6 +69,19 @@ impl WfpEngine {
         Ok(())
     }
 
+    /// Windows-parity API: transactions are a no-op on the simulator
+    /// (its HashMap either applies the whole rebuild or fails at the
+    /// first filter — there is no engine state to roll back).
+    pub fn txn_begin(&self) -> Result<(), WfpError> {
+        Ok(())
+    }
+    pub fn txn_commit(&self) -> Result<(), WfpError> {
+        Ok(())
+    }
+    pub fn txn_abort(&self) -> Result<(), WfpError> {
+        Ok(())
+    }
+
     /// Windows-parity hook: nothing persistent exists on this platform.
     pub fn refresh_install_state(&self) {}
 
@@ -92,25 +105,41 @@ impl WfpEngine {
     }
 
     /// Add an app filter (allow or block); blocks sit above the rule
-    /// ladder for parity with the Windows engine. `app_blob` is accepted
-    /// for signature parity; the simulator ignores it.
+    /// ladder for parity with the Windows engine. The blob must be
+    /// non-empty: the Windows engine refuses blanket (condition-free)
+    /// app filters, and so does the simulator.
     pub fn add_app_filter(
         &self,
         owner: &str,
         display: &str,
         allow: bool,
-        _app_blob: &[u8],
+        app_blob: &[u8],
     ) -> Result<uuid::Uuid, WfpError> {
+        if app_blob.is_empty() {
+            return Err(WfpError(format!(
+                "app blob empty for {owner:?} — refusing blanket filter"
+            )));
+        }
         let weight = if allow {
             weights::APP
         } else {
             weights::HIGHEST
         };
-        self.add_filter(owner, display, allow, weight)
+        // Windows installs one filter per ALE layer (4); mirror that so
+        // filter_count() parity holds across platforms.
+        let mut first = None;
+        for _ in 0..4 {
+            let k = self.add_filter(owner, display, allow, weight)?;
+            if first.is_none() {
+                first = Some(k);
+            }
+        }
+        Ok(first.unwrap_or_else(uuid::Uuid::new_v4))
     }
 
     /// Add filters for one rule string (one simulated filter per parsed
-    /// part, matching the Windows per-part-per-layer model).
+    /// part, matching the Windows per-part-per-layer model, including
+    /// the layer/direction/family gating).
     #[allow(clippy::too_many_arguments)]
     pub fn add_rule_filter(
         &self,
@@ -118,13 +147,17 @@ impl WfpEngine {
         display: &str,
         rule_remote: &str,
         rule_local: &str,
-        _direction: xwall_core::rules::Direction,
-        _address_family: xwall_core::rules::AddressFamily,
-        _protocol: u8,
+        direction: xwall_core::rules::Direction,
+        address_family: xwall_core::rules::AddressFamily,
+        protocol: u8,
         allow: bool,
         weight: u8,
-        _app_blob: Option<&[u8]>,
+        app_blob: Option<&[u8]>,
     ) -> Result<usize, WfpError> {
+        use xwall_core::rules::{
+            direction_allows_side, family_allows, part_fits_family, AddressFamily, Direction,
+            Direction::*,
+        };
         let (remote_parts, err) = xwall_core::rules::parse_rule_string(rule_remote);
         if let Some(e) = err {
             return Err(WfpError(format!("rule remote: {e}")));
@@ -133,16 +166,55 @@ impl WfpEngine {
         if let Some(e) = err {
             return Err(WfpError(format!("rule local: {e}")));
         }
-        let parts = remote_parts.len() + local_parts.len();
+        // Same layer table as Windows: (layer, family, side).
+        const SIM_LAYERS: &[((), AddressFamily, Direction)] = &[
+            ((), AddressFamily::V4, Outbound),
+            ((), AddressFamily::V4, Inbound),
+            ((), AddressFamily::V6, Outbound),
+            ((), AddressFamily::V6, Inbound),
+        ];
+        let mut parts = 0usize;
+        for &(_l, fam, side) in SIM_LAYERS {
+            let layer_is_v6 = matches!(fam, AddressFamily::V6);
+            let layer_is_inbound = matches!(side, Inbound);
+            if !direction_allows_side(direction, layer_is_inbound)
+                || !family_allows(address_family, layer_is_v6)
+            {
+                continue;
+            }
+            let any_remote = remote_parts
+                .iter()
+                .any(|p| part_fits_family(&p.address, layer_is_v6));
+            let any_local = local_parts
+                .iter()
+                .any(|p| part_fits_family(&p.address, layer_is_v6));
+            if app_blob.is_some() && !any_remote && !any_local {
+                continue; // blanket-filter guard, same as Windows
+            }
+            parts += remote_parts
+                .iter()
+                .filter(|p| part_fits_family(&p.address, layer_is_v6))
+                .count();
+            parts += local_parts
+                .iter()
+                .filter(|p| part_fits_family(&p.address, layer_is_v6))
+                .count();
+        }
+        // Windows semantics: empty part lists are an error, but a
+        // non-empty list whose parts all skip every layer (e.g. a v6-only
+        // rule with family=V4) adds zero filters and returns Ok(0).
         if parts == 0 {
-            return Err(WfpError("rule has no matchers".into()));
+            if remote_parts.is_empty() && local_parts.is_empty() {
+                return Err(WfpError("rule has no matchers".into()));
+            }
+            return Ok(0);
         }
         let mut map = self.filters.lock().map_err(|e| WfpError(e.to_string()))?;
         let entry = map.entry(owner.to_string()).or_default();
         for _ in 0..parts {
             entry.push(uuid::Uuid::new_v4());
         }
-        let _ = (display, allow, weight);
+        let _ = (display, allow, weight, protocol);
         Ok(parts)
     }
 
@@ -382,7 +454,11 @@ mod tests {
         assert_eq!(e.install_state(), crate::InstallState::Disabled);
         e.install(false).unwrap();
         assert_eq!(e.install_state(), crate::InstallState::Enabled);
-        let g = e.add_app_filter("a.exe", "a.exe", true, &[]).unwrap();
+        // Empty blob = blanket filter → refused, same as Windows.
+        assert!(e.add_app_filter("a.exe", "a.exe", true, &[]).is_err());
+        // A real blob installs one filter per ALE layer (4).
+        let blob: Vec<u8> = vec![1, 2, 3];
+        let g = e.add_app_filter("a.exe", "a.exe", true, &blob).unwrap();
         assert!(!g.as_hyphenated().to_string().is_empty());
         // Default deny + loopback + rules add their filters.
         assert_eq!(e.add_default_deny("#deny", "deny", true, true).unwrap(), 4);
@@ -401,10 +477,13 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(e.filter_count(), 10);
+        // "53" ports-only + Outbound matches both v4-out and v6-out
+        // layers → 2 filters (was 1 before the layer-parity fix).
+        assert_eq!(n, 2);
+        // 4 (app, per-layer) + 4 deny + 4 loopback + 2 rule.
+        assert_eq!(e.filter_count(), 14);
         e.remove_owner_filters("a.exe").unwrap();
-        assert_eq!(e.filter_count(), 9);
+        assert_eq!(e.filter_count(), 10);
         e.reset_filters().unwrap();
         assert_eq!(e.filter_count(), 0);
         e.uninstall().unwrap();

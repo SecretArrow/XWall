@@ -95,6 +95,12 @@ pub fn apply_connections(apps: &mut AppDb, conns: &[ConnectionInfo]) {
 
 /// Fold per-pid resource samples into the app database (pid → app_id map
 /// provided by the caller).
+///
+/// `net_bytes_in/out` from the sampler are per-socket cumulative EStats
+/// counters summed across an app's pids — a LEVEL, not a delta. The
+/// "total" columns must accumulate the per-tick DELTA, not the level:
+/// adding the level every tick would double-count everything (a browser
+/// holding 2 GiB cumulative reads as ~7 TiB after an hour of 1 Hz ticks).
 pub fn apply_proc_stats(
     apps: &mut AppDb,
     pid_to_app: &dyn Fn(u32) -> Option<String>,
@@ -111,14 +117,12 @@ pub fn apply_proc_stats(
         disk_w: f64,
         n: u32,
     }
-    let mut per_app: HashMap<&str, Agg> = HashMap::new();
+    let mut per_app: HashMap<String, Agg> = HashMap::new();
     for (pid, st) in stats {
         let Some(app_id) = pid_to_app(*pid) else {
             continue;
         };
-        let e = per_app
-            .entry(app_id.leak() /* keys live in the db */ as &str)
-            .or_default();
+        let e = per_app.entry(app_id).or_default();
         e.cpu += st.cpu_percent as f64;
         e.mem = e.mem.max(st.memory_bytes);
         e.bytes_in += st.net_bytes_in;
@@ -127,15 +131,48 @@ pub fn apply_proc_stats(
         e.disk_w += st.disk_write_rate;
         e.n += 1;
     }
-    for (app_id, agg) in per_app {
+    for (app_id, agg) in &per_app {
         if let Some(app) = apps.get_mut(app_id) {
             app.stats.cpu_percent = agg.cpu as f32;
             app.stats.memory_bytes = agg.mem;
+            // Level (current cumulative sum) for the live columns.
             app.stats.net_bytes_in = agg.bytes_in;
             app.stats.net_bytes_out = agg.bytes_out;
+            // Totals accumulate only the per-tick delta above the level
+            // seen last tick (saturating: a closed socket drops the level,
+            // and negative deltas must not shrink the lifetime total).
+            let d_in = agg.bytes_in.saturating_sub(app.stats.total_seen_in);
+            let d_out = agg.bytes_out.saturating_sub(app.stats.total_seen_out);
+            app.net.bytes_in_total = app.net.bytes_in_total.saturating_add(d_in);
+            app.net.bytes_out_total = app.net.bytes_out_total.saturating_add(d_out);
+            app.stats.total_seen_in = agg.bytes_in;
+            app.stats.total_seen_out = agg.bytes_out;
             app.stats.disk_read_rate = agg.disk_r;
             app.stats.disk_write_rate = agg.disk_w;
             app.stats.sampled_at = stats.first().map(|(_, s)| s.sampled_at).unwrap_or(0);
+        } else {
+            // App rows not present this pass (process gone) must not
+            // keep stale cpu/mem/disk values forever.
+            if let Some(app) = apps.get_mut(app_id) {
+                app.stats.cpu_percent = 0.0;
+                app.stats.memory_bytes = 0;
+                app.stats.disk_read_rate = 0.0;
+                app.stats.disk_write_rate = 0.0;
+            }
+        }
+    }
+    // Reset stale stats for apps with no live processes this pass.
+    let live: std::collections::HashSet<&String> = per_app.keys().collect();
+    for app in apps.iter_mut() {
+        if !live.contains(&app.id) {
+            app.stats.cpu_percent = 0.0;
+            app.stats.memory_bytes = 0;
+            app.stats.net_bytes_in = 0;
+            app.stats.net_bytes_out = 0;
+            app.stats.disk_read_rate = 0.0;
+            app.stats.disk_write_rate = 0.0;
+            app.stats.total_seen_in = 0;
+            app.stats.total_seen_out = 0;
         }
     }
 }
@@ -220,13 +257,21 @@ mod tests {
                 disk_read_rate: 1.0,
                 disk_write_rate: 2.0,
                 sampled_at: 7,
+                total_seen_in: 0,
+                total_seen_out: 0,
             },
         )];
+        apply_proc_stats(&mut db, &pid_map, &stats);
         apply_proc_stats(&mut db, &pid_map, &stats);
         let a = db.get("a.exe").unwrap();
         assert_eq!(a.stats.cpu_percent, 12.5);
         assert_eq!(a.stats.memory_bytes, 2048);
         assert_eq!(a.stats.net_bytes_in, 100);
+        // Totals accumulate the per-tick DELTA, not the cumulative level:
+        // a second identical pass must add exactly the same 100/200 once
+        // (not double-count the level into 200/400).
+        assert_eq!(a.net.bytes_in_total, 100);
+        assert_eq!(a.net.bytes_out_total, 200);
         // top_by_cpu finds it.
         assert_eq!(db.top_by_cpu(5)[0].id, "a.exe");
     }

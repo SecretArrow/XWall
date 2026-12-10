@@ -13,6 +13,11 @@ ui/dist/
 .env
 .secrets/
 
+# Runtime artifacts written next to dev binaries
+/xwall.json
+xwall.json.tmp
+profile.json.tmp
+
 # OS
 .DS_Store
 Thumbs.db

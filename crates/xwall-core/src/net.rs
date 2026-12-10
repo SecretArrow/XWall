@@ -68,6 +68,27 @@ impl ConnState {
         }
     }
 
+    /// MIB TCP state code for this state (inverse of `from_mib`).
+    pub fn mib_code(self) -> u32 {
+        use ConnState::*;
+        match self {
+            Closed => 1,
+            Listen => 2,
+            SynSent => 3,
+            SynReceived => 4,
+            Established => 5,
+            FinWait1 => 6,
+            FinWait2 => 7,
+            CloseWait => 8,
+            Closing => 9,
+            LastAck => 10,
+            TimeWait => 11,
+            DeleteTcb => 12,
+            Bound => 0,
+        }
+    }
+
+    /// MIB TCP state code name for this state.
     pub fn as_str(self) -> &'static str {
         use ConnState::*;
         match self {

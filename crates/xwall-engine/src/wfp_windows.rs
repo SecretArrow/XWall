@@ -21,18 +21,21 @@ use std::sync::Mutex;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
-    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
-    FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmProviderDeleteByKey0, FwpmProviderGetByKey0,
-    FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FWPM_ACTION0, FWPM_ACTION0_0,
-    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_INTERFACE_TYPE, FWPM_CONDITION_IP_LOCAL_ADDRESS,
-    FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
-    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmEngineSetOption0, FwpmFilterAdd0,
+    FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0,
+    FwpmFilterEnum0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0,
+    FwpmProviderDeleteByKey0, FwpmProviderGetByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
+    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0,
+    FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_INTERFACE_TYPE,
+    FWPM_CONDITION_IP_LOCAL_ADDRESS, FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
+    FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_ENGINE_NET_EVENT_MATCH_ANY_KEYWORDS, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
-    FWPM_SESSION0, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB,
-    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0,
-    FWP_V4_ADDR_AND_MASK, FWP_V6_ADDR_AND_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    FWPM_NET_EVENT_KEYWORD_CLASSIFY_ALLOW, FWPM_PROVIDER0, FWPM_SESSION0, FWPM_SUBLAYER0,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0,
+    FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE0, FWP_V4_ADDR_AND_MASK,
+    FWP_V6_ADDR_AND_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 
 /// Fixed object GUIDs for XWall (stable across versions; distinct from
@@ -56,6 +59,8 @@ mod fwp_type {
     pub const UINT16: i32 = 2;
     pub const UINT32: i32 = 3;
     pub const BYTE_BLOB: i32 = 12;
+    /// FWP_BYTE_ARRAY16_TYPE (used for v6 address range endpoints).
+    pub const BYTE_ARRAY16: i32 = 11;
     pub const V4_ADDR_MASK: i32 = 0x100;
     pub const V6_ADDR_AND_MASK: i32 = 0x101;
     pub const RANGE: i32 = 0x102;
@@ -93,6 +98,14 @@ enum Cond {
     LocalV4(u32, u32),
     /// Local IPv6 prefix.
     LocalV6([u8; 16], u8),
+    /// Remote IPv4 address range, inclusive (host-order).
+    RemoteV4Range(u32, u32),
+    /// Local IPv4 address range, inclusive.
+    LocalV4Range(u32, u32),
+    /// Remote IPv6 address range, inclusive (network-order bytes).
+    RemoteV6Range([u8; 16], [u8; 16]),
+    /// Local IPv6 address range, inclusive.
+    LocalV6Range([u8; 16], [u8; 16]),
     /// Remote port range (inclusive).
     RemotePort(u16, u16),
     /// Local port range (inclusive).
@@ -149,9 +162,17 @@ impl WfpEngine {
 
     /// Open the engine, purge stale filters from previous runs, register
     /// provider + sublayer if absent.
+    ///
+    /// The session is NON-dynamic (flags = 0) so objects created through
+    /// it survive the session close; our explicit crash-safe start (purge
+    /// + rebuild in `install`/`apply_all_filters`) then owns their
+    /// lifecycle instead of the OS silently deleting them.
     pub fn install(&self, temporary: bool) -> Result<(), WfpError> {
         let mut session: FWPM_SESSION0 = unsafe { mem::zeroed() };
-        session.flags = 0x1; // FWPM_SESSION_FLAG_NON_TXN
+        session.flags = 0; // 0x1 would be FWPM_SESSION_FLAG_DYNAMIC —
+                           // filters added through a dynamic session are deleted when the
+                           // session closes, which would silently unload the firewall on
+                           // exit/crash. We want persistence + explicit purge-on-start.
         session.txnWaitTimeoutInMSec = 9000;
         let mut engine: HANDLE = std::ptr::null_mut();
         let hr = unsafe {
@@ -215,6 +236,60 @@ impl WfpEngine {
         drop(guard);
         self.installed.store(true, Ordering::SeqCst);
         self.temporary.store(temporary, Ordering::SeqCst);
+
+        // Allow classify events so the "allowed" rows of the event log
+        // work: WFP only reports CLASSIFY_ALLOW when the engine keyword
+        // mask requests it (drops are always collected). Best-effort —
+        // older platforms that reject the option still deliver drops.
+        unsafe { self.enable_allow_events() };
+        Ok(())
+    }
+
+    /// Set the engine net-event keyword mask to include CLASSIFY_ALLOW.
+    /// Requires the engine handle to be open; errors are swallowed by the
+    /// caller (feature degrades to drops-only).
+    unsafe fn enable_allow_events(&self) {
+        let Ok(Some(engine)) = self.handle() else {
+            return;
+        };
+        let mut v: FWP_VALUE0 = mem::zeroed();
+        v.r#type = fwp_type::UINT32;
+        v.Anonymous.uint32 = FWPM_NET_EVENT_KEYWORD_CLASSIFY_ALLOW;
+        let _ = FwpmEngineSetOption0(
+            engine,
+            FWPM_ENGINE_NET_EVENT_MATCH_ANY_KEYWORDS,
+            &v as *const FWP_VALUE0,
+        );
+    }
+
+    /// Begin a WFP transaction on the open engine session. All filter
+    /// adds until commit/abort are staged atomically.
+    pub fn txn_begin(&self) -> Result<(), WfpError> {
+        let engine = self.open()?;
+        let hr = unsafe { FwpmTransactionBegin0(engine, 0) };
+        if hr != 0 {
+            return Err(WfpError(format!("FwpmTransactionBegin0 {}", hr_str(hr))));
+        }
+        Ok(())
+    }
+
+    /// Commit the current transaction.
+    pub fn txn_commit(&self) -> Result<(), WfpError> {
+        let engine = self.open()?;
+        let hr = unsafe { FwpmTransactionCommit0(engine) };
+        if hr != 0 {
+            return Err(WfpError(format!("FwpmTransactionCommit0 {}", hr_str(hr))));
+        }
+        Ok(())
+    }
+
+    /// Abort the current transaction (rolls back staged filter adds).
+    pub fn txn_abort(&self) -> Result<(), WfpError> {
+        let engine = self.open()?;
+        let hr = unsafe { FwpmTransactionAbort0(engine) };
+        if hr != 0 {
+            return Err(WfpError(format!("FwpmTransactionAbort0 {}", hr_str(hr))));
+        }
         Ok(())
     }
 
@@ -227,7 +302,7 @@ impl WfpEngine {
         }
         unsafe {
             let mut session: FWPM_SESSION0 = mem::zeroed();
-            session.flags = 0x1; // NON_TXN
+            session.flags = 0; // non-dynamic, same as `install`
             session.txnWaitTimeoutInMSec = 9000;
             let mut engine: HANDLE = std::ptr::null_mut();
             if FwpmEngineOpen0(
@@ -256,7 +331,14 @@ impl WfpEngine {
     /// The sublayer is fully enumerated so nothing can leak even when the
     /// in-memory bookkeeping was lost (crash / reboot).
     pub fn uninstall(&self) -> Result<(), WfpError> {
-        let engine = self.handle()?;
+        // `take()` (not `handle()`): after FwpmEngineClose0 the stored
+        // handle is dangling; leaving it in the mutex would double-close
+        // on the next install()/Drop.
+        let engine = self
+            .engine
+            .lock()
+            .map_err(|e| WfpError(e.to_string()))?
+            .take();
         self.filter_guids
             .lock()
             .map_err(|e| WfpError(e.to_string()))?
@@ -265,14 +347,31 @@ impl WfpEngine {
             self.installed.store(false, Ordering::SeqCst);
             return Ok(());
         };
+        let mut first_err = None;
         unsafe {
-            let _ = purge_sublayer_filters(engine);
-            let _ = FwpmSubLayerDeleteByKey0(engine, &guids::SUBLAYER);
-            let _ = FwpmProviderDeleteByKey0(engine, &guids::PROVIDER);
+            if let Err(e) = purge_sublayer_filters(engine) {
+                first_err = Some(e);
+            }
+            let hr_sub = FwpmSubLayerDeleteByKey0(engine, &guids::SUBLAYER);
+            let hr_prov = FwpmProviderDeleteByKey0(engine, &guids::PROVIDER);
             FwpmEngineClose0(engine);
+            if hr_sub != 0 && hr_sub != FWP_E_ALREADY_EXISTS {
+                first_err =
+                    first_err.or(Some(format!("FwpmSubLayerDeleteByKey0 {}", hr_str(hr_sub))));
+            }
+            if hr_prov != 0 && hr_prov != FWP_E_ALREADY_EXISTS {
+                first_err = first_err.or(Some(format!(
+                    "FwpmProviderDeleteByKey0 {}",
+                    hr_str(hr_prov)
+                )));
+            }
         }
         self.installed.store(false, Ordering::SeqCst);
-        Ok(())
+        self.temporary.store(false, Ordering::SeqCst);
+        match first_err {
+            None => Ok(()),
+            Some(e) => Err(WfpError(e)),
+        }
     }
 
     /// Install state derived from the tracked flag.
@@ -299,11 +398,18 @@ impl WfpEngine {
         allow: bool,
         app_blob: &[u8],
     ) -> Result<Uuid, WfpError> {
+        // A missing app blob would leave the filter with no scoping
+        // condition, i.e. a blanket allow/block for EVERY process on the
+        // machine. Fail loudly instead — the caller keeps the previous
+        // filter state and surfaces the error.
+        if app_blob.is_empty() {
+            return Err(WfpError(format!(
+                "app blob empty for {owner:?} (exe path unresolved?) — refusing blanket filter"
+            )));
+        }
         let engine = self.open()?;
         let mut conds: Vec<Cond> = Vec::new();
-        if !app_blob.is_empty() {
-            conds.push(Cond::AppBlob(app_blob.to_vec()));
-        }
+        conds.push(Cond::AppBlob(app_blob.to_vec()));
         let weight = if allow {
             xwall_core::rules::weights::APP
         } else {
@@ -353,6 +459,15 @@ impl WfpEngine {
         let mut added = 0usize;
         for &(layer, fam, side) in LAYERS {
             if !direction_allows(direction, side) || !family_allows(address_family, fam) {
+                continue;
+            }
+            // A scoped rule must keep at least one address/port condition
+            // per layer: an app-only condition on a family-mismatched
+            // layer would silently become a blanket allow/block for the
+            // whole app, so skip the layer entirely instead.
+            let any_remote = remote_parts.iter().any(|p| part_fits(&p.address, fam));
+            let any_local = local_parts.iter().any(|p| part_fits(&p.address, fam));
+            if app_blob.is_some() && !any_remote && !any_local {
                 continue;
             }
             for p in &remote_parts {
@@ -622,22 +737,22 @@ fn push_addr_conds(
     out: &mut Vec<Cond>,
 ) {
     let Some(m) = address else { return };
+    // Ranges compile to FWP_MATCH_RANGE (exact low..high) — a single
+    // covering prefix would both over-match below `lo` and drop the top
+    // of the range, silently mis-scoping the rule.
     let c = match m {
         xwall_core::rules::AddressMatcher::Exact(IpAddr::V4(a)) => {
             Cond::RemoteV4(u32::from(*a), u32::MAX)
         }
         xwall_core::rules::AddressMatcher::Range(IpAddr::V4(lo), IpAddr::V4(hi)) => {
-            // Express the range as a covering mask on the network address.
-            let (net, bits) = covering_prefix(u32::from(*lo), u32::from(*hi));
-            Cond::RemoteV4(net, prefix_to_v4_mask(bits))
+            Cond::RemoteV4Range(u32::from(*lo), u32::from(*hi))
         }
         xwall_core::rules::AddressMatcher::Cidr(IpAddr::V4(n), bits) => {
             Cond::RemoteV4(v4_network(u32::from(*n), *bits), prefix_to_v4_mask(*bits))
         }
         xwall_core::rules::AddressMatcher::Exact(IpAddr::V6(a)) => Cond::RemoteV6(octets(a), 128),
         xwall_core::rules::AddressMatcher::Range(IpAddr::V6(lo), IpAddr::V6(hi)) => {
-            let (net, bits) = covering_prefix_v6(octets(lo), octets(hi));
-            Cond::RemoteV6(net, bits)
+            Cond::RemoteV6Range(octets(lo), octets(hi))
         }
         xwall_core::rules::AddressMatcher::Cidr(IpAddr::V6(n), bits) => {
             Cond::RemoteV6(v6_network(octets(n), *bits), *bits)
@@ -651,6 +766,8 @@ fn mirror_local(c: Cond) -> Cond {
     match c {
         Cond::RemoteV4(a, m) => Cond::LocalV4(a, m),
         Cond::RemoteV6(a, p) => Cond::LocalV6(a, p),
+        Cond::RemoteV4Range(lo, hi) => Cond::LocalV4Range(lo, hi),
+        Cond::RemoteV6Range(lo, hi) => Cond::LocalV6Range(lo, hi),
         other => other,
     }
 }
@@ -677,36 +794,6 @@ fn prefix_to_v4_mask(bits: u8) -> u32 {
     } else {
         u32::MAX << (32 - bits as u32)
     }
-}
-
-/// Smallest covering prefix for an inclusive v4 range.
-fn covering_prefix(lo: u32, hi: u32) -> (u32, u8) {
-    if lo == hi {
-        return (lo, 32);
-    }
-    let diff = hi - lo;
-    let bits = 32 - diff.next_power_of_two().trailing_zeros().min(32) as u8;
-    let bits = bits.max(1);
-    let mask = prefix_to_v4_mask(bits);
-    (lo & mask, bits)
-}
-
-/// Smallest covering prefix for an inclusive v6 range (per byte, simple).
-fn covering_prefix_v6(lo: [u8; 16], hi: [u8; 16]) -> ([u8; 16], u8) {
-    let mut net = [0u8; 16];
-    let mut prefix = 0u8;
-    for i in 0..16 {
-        if lo[i] == hi[i] {
-            net[i] = lo[i];
-            prefix += 8;
-        } else {
-            // First differing byte: emit a /8 byte prefix on that byte.
-            net[i] = lo[i];
-            prefix += 8;
-            break;
-        }
-    }
-    (net, prefix.min(128))
 }
 
 fn v6_network(addr: [u8; 16], bits: u8) -> [u8; 16] {
@@ -747,148 +834,134 @@ fn add_filter_one(
     let mut name16: Vec<u16> = "XWall".encode_utf16().collect();
     name16.push(0);
 
-    // Backing storage for every condition value; all pointers are taken
-    // after the vectors are fully built and freed at scope exit.
-    let mut blob_holder: Option<Vec<u8>> = None;
-    let mut blob_struct: Option<FWP_BYTE_BLOB> = None;
+    // Backing storage for every condition value. All pointers are taken
+    // AFTER every value is stored (two-phase build): pushing to a Vec can
+    // reallocate it, which would dangle pointers taken on earlier entries.
+    let mut blob_holder: Vec<Vec<u8>> = Vec::new();
     let mut v4_masks: Vec<FWP_V4_ADDR_MASK> = Vec::new();
     let mut v6_masks: Vec<FWP_V6_ADDR_AND_MASK> = Vec::new();
     let mut ranges: Vec<FWP_RANGE0> = Vec::new();
+    let mut v6_arrays: Vec<FWP_BYTE_ARRAY16> = Vec::new();
 
-    let mut built: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(conds.len());
+    // Phase 1: store every value; remember where it will live.
+    // Slot = (field key, match type, kind, index into its storage Vec).
+    enum Slot {
+        Blob(usize),
+        V4Mask(usize),
+        V6Mask(usize),
+        Range(usize),
+        Uint8(u8),
+        Uint32(u32),
+    }
+    let mut slots: Vec<(windows_sys::core::GUID, i32, Slot)> = Vec::with_capacity(conds.len());
     for c in conds {
-        let (field, match_type, value) = match c {
+        let slot = match c {
             Cond::AppBlob(b) => {
-                blob_holder = Some(b.clone());
-                let data = blob_holder.as_ref().unwrap();
-                blob_struct = Some(FWP_BYTE_BLOB {
-                    size: data.len() as u32,
-                    data: data.as_ptr() as *mut u8,
-                });
-                (
-                    FWPM_CONDITION_ALE_APP_ID,
-                    FWP_MATCH_EQUAL,
-                    FWP_CONDITION_VALUE0 {
-                        r#type: fwp_type::BYTE_BLOB,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            byteBlob: blob_struct.as_ref().unwrap() as *const _
-                                as *mut FWP_BYTE_BLOB,
-                        },
-                    },
-                )
+                blob_holder.push(b.clone());
+                Slot::Blob(blob_holder.len() - 1)
             }
-            Cond::RemoteV4(addr, mask) => {
+            Cond::RemoteV4(addr, mask) | Cond::LocalV4(addr, mask) => {
                 v4_masks.push(FWP_V4_ADDR_MASK {
                     addr: *addr,
                     mask: *mask,
                 });
-                (
-                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    FWP_MATCH_EQUAL,
-                    FWP_CONDITION_VALUE0 {
-                        r#type: fwp_type::V4_ADDR_MASK,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            v4AddrMask: v4_masks.last().unwrap() as *const _
-                                as *mut FWP_V4_ADDR_MASK,
-                        },
-                    },
-                )
+                Slot::V4Mask(v4_masks.len() - 1)
             }
-            Cond::RemoteV6(addr, prefix) => {
+            Cond::RemoteV6(addr, prefix) | Cond::LocalV6(addr, prefix) => {
                 v6_masks.push(FWP_V6_ADDR_AND_MASK {
                     addr: *addr,
                     prefixLength: *prefix,
                 });
-                (
-                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    FWP_MATCH_EQUAL,
-                    FWP_CONDITION_VALUE0 {
-                        r#type: fwp_type::V6_ADDR_AND_MASK,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            v6AddrMask: v6_masks.last().unwrap() as *const _
-                                as *mut FWP_V6_ADDR_AND_MASK,
-                        },
-                    },
-                )
+                Slot::V6Mask(v6_masks.len() - 1)
             }
-            Cond::LocalV4(addr, mask) => {
-                v4_masks.push(FWP_V4_ADDR_MASK {
-                    addr: *addr,
-                    mask: *mask,
-                });
-                (
-                    FWPM_CONDITION_IP_LOCAL_ADDRESS,
-                    FWP_MATCH_EQUAL,
-                    FWP_CONDITION_VALUE0 {
-                        r#type: fwp_type::V4_ADDR_MASK,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            v4AddrMask: v4_masks.last().unwrap() as *const _
-                                as *mut FWP_V4_ADDR_MASK,
-                        },
-                    },
-                )
+            Cond::RemoteV6Range(lo, hi) | Cond::LocalV6Range(lo, hi) => {
+                ranges.push(v6_range_value(*lo, *hi, &mut v6_arrays));
+                Slot::Range(ranges.len() - 1)
             }
-            Cond::LocalV6(addr, prefix) => {
-                v6_masks.push(FWP_V6_ADDR_AND_MASK {
-                    addr: *addr,
-                    prefixLength: *prefix,
-                });
-                (
-                    FWPM_CONDITION_IP_LOCAL_ADDRESS,
-                    FWP_MATCH_EQUAL,
-                    FWP_CONDITION_VALUE0 {
-                        r#type: fwp_type::V6_ADDR_AND_MASK,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            v6AddrMask: v6_masks.last().unwrap() as *const _
-                                as *mut FWP_V6_ADDR_AND_MASK,
-                        },
-                    },
-                )
+            Cond::RemoteV4Range(lo, hi) | Cond::LocalV4Range(lo, hi) => {
+                ranges.push(u32_range_value(*lo, *hi));
+                Slot::Range(ranges.len() - 1)
             }
-            Cond::RemotePort(lo, hi) => {
+            Cond::RemotePort(lo, hi) | Cond::LocalPort(lo, hi) => {
                 ranges.push(range_value(*lo, *hi));
-                (
-                    FWPM_CONDITION_IP_REMOTE_PORT,
-                    FWP_MATCH_RANGE,
-                    FWP_CONDITION_VALUE0 {
-                        r#type: fwp_type::RANGE,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            rangeValue: ranges.last().unwrap() as *const _ as *mut FWP_RANGE0,
-                        },
-                    },
-                )
+                Slot::Range(ranges.len() - 1)
             }
-            Cond::LocalPort(lo, hi) => {
-                ranges.push(range_value(*lo, *hi));
-                (
-                    FWPM_CONDITION_IP_LOCAL_PORT,
-                    FWP_MATCH_RANGE,
-                    FWP_CONDITION_VALUE0 {
-                        r#type: fwp_type::RANGE,
-                        Anonymous: FWP_CONDITION_VALUE0_0 {
-                            rangeValue: ranges.last().unwrap() as *const _ as *mut FWP_RANGE0,
-                        },
-                    },
-                )
+            Cond::Protocol(p) => Slot::Uint8(*p),
+            Cond::Loopback => Slot::Uint32(IF_TYPE_SOFTWARE_LOOPBACK),
+        };
+        let (field, match_type) = match c {
+            Cond::AppBlob(_) => (FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL),
+            Cond::RemoteV4(_, _) | Cond::RemoteV4Range(_, _) => {
+                (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL)
             }
-            Cond::Protocol(p) => (
-                FWPM_CONDITION_IP_PROTOCOL,
-                FWP_MATCH_EQUAL,
-                FWP_CONDITION_VALUE0 {
-                    r#type: fwp_type::UINT8,
-                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: *p },
+            Cond::LocalV4(_, _) | Cond::LocalV4Range(_, _) => {
+                (FWPM_CONDITION_IP_LOCAL_ADDRESS, FWP_MATCH_EQUAL)
+            }
+            Cond::RemoteV6(_, _) | Cond::RemoteV6Range(_, _) => {
+                (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL)
+            }
+            Cond::LocalV6(_, _) | Cond::LocalV6Range(_, _) => {
+                (FWPM_CONDITION_IP_LOCAL_ADDRESS, FWP_MATCH_EQUAL)
+            }
+            Cond::RemotePort(_, _) => (FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_RANGE),
+            Cond::LocalPort(_, _) => (FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_RANGE),
+            Cond::Protocol(_) => (FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL),
+            Cond::Loopback => (FWPM_CONDITION_INTERFACE_TYPE, FWP_MATCH_EQUAL),
+        };
+        // Address ranges need FWP_MATCH_RANGE, not FWP_MATCH_EQUAL.
+        let match_type = match c {
+            Cond::RemoteV4Range(_, _)
+            | Cond::LocalV4Range(_, _)
+            | Cond::RemoteV6Range(_, _)
+            | Cond::LocalV6Range(_, _) => FWP_MATCH_RANGE,
+            _ => match_type,
+        };
+        slots.push((field, match_type, slot));
+    }
+
+    // Phase 2: all storage Vecs are final; take pointers safely.
+    let blob_ptrs: Vec<FWP_BYTE_BLOB> = blob_holder
+        .iter()
+        .map(|d| FWP_BYTE_BLOB {
+            size: d.len() as u32,
+            data: d.as_ptr() as *mut u8,
+        })
+        .collect();
+    let mut built: Vec<FWPM_FILTER_CONDITION0> = Vec::with_capacity(slots.len());
+    for (field, match_type, slot) in slots {
+        let value = match slot {
+            Slot::Blob(i) => FWP_CONDITION_VALUE0 {
+                r#type: fwp_type::BYTE_BLOB,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    byteBlob: &blob_ptrs[i] as *const _ as *mut FWP_BYTE_BLOB,
                 },
-            ),
-            Cond::Loopback => (
-                FWPM_CONDITION_INTERFACE_TYPE,
-                FWP_MATCH_EQUAL,
-                FWP_CONDITION_VALUE0 {
-                    r#type: fwp_type::UINT32,
-                    Anonymous: FWP_CONDITION_VALUE0_0 {
-                        uint32: IF_TYPE_SOFTWARE_LOOPBACK,
-                    },
+            },
+            Slot::V4Mask(i) => FWP_CONDITION_VALUE0 {
+                r#type: fwp_type::V4_ADDR_MASK,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    v4AddrMask: &v4_masks[i] as *const _ as *mut FWP_V4_ADDR_MASK,
                 },
-            ),
+            },
+            Slot::V6Mask(i) => FWP_CONDITION_VALUE0 {
+                r#type: fwp_type::V6_ADDR_AND_MASK,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    v6AddrMask: &v6_masks[i] as *const _ as *mut FWP_V6_ADDR_AND_MASK,
+                },
+            },
+            Slot::Range(i) => FWP_CONDITION_VALUE0 {
+                r#type: fwp_type::RANGE,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    rangeValue: &ranges[i] as *const _ as *mut FWP_RANGE0,
+                },
+            },
+            Slot::Uint8(v) => FWP_CONDITION_VALUE0 {
+                r#type: fwp_type::UINT8,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint8: v },
+            },
+            Slot::Uint32(v) => FWP_CONDITION_VALUE0 {
+                r#type: fwp_type::UINT32,
+                Anonymous: FWP_CONDITION_VALUE0_0 { uint32: v },
+            },
         };
         built.push(FWPM_FILTER_CONDITION0 {
             fieldKey: field,
@@ -937,6 +1010,43 @@ fn range_value(lo: u16, hi: u16) -> FWP_RANGE0 {
         valueHigh: FWP_VALUE0 {
             r#type: fwp_type::UINT16,
             Anonymous: FWP_VALUE0_0 { uint16: hi },
+        },
+    }
+}
+
+/// IPv4 address range as FWP_MATCH_RANGE (host-order UINT32 endpoints).
+fn u32_range_value(lo: u32, hi: u32) -> FWP_RANGE0 {
+    FWP_RANGE0 {
+        valueLow: FWP_VALUE0 {
+            r#type: fwp_type::UINT32,
+            Anonymous: FWP_VALUE0_0 { uint32: lo },
+        },
+        valueHigh: FWP_VALUE0 {
+            r#type: fwp_type::UINT32,
+            Anonymous: FWP_VALUE0_0 { uint32: hi },
+        },
+    }
+}
+
+/// IPv6 address range as FWP_MATCH_RANGE (BYTE_ARRAY16 endpoints).
+/// The 16-byte endpoint arrays must outlive the FwpmFilterAdd0 call; the
+/// caller's `v6_array_storage` keeps them alive.
+fn v6_range_value(lo: [u8; 16], hi: [u8; 16], storage: &mut Vec<FWP_BYTE_ARRAY16>) -> FWP_RANGE0 {
+    storage.push(FWP_BYTE_ARRAY16 { byteArray16: lo });
+    storage.push(FWP_BYTE_ARRAY16 { byteArray16: hi });
+    let n = storage.len();
+    FWP_RANGE0 {
+        valueLow: FWP_VALUE0 {
+            r#type: fwp_type::BYTE_ARRAY16,
+            Anonymous: FWP_VALUE0_0 {
+                byteArray16: &mut storage[n - 2],
+            },
+        },
+        valueHigh: FWP_VALUE0 {
+            r#type: fwp_type::BYTE_ARRAY16,
+            Anonymous: FWP_VALUE0_0 {
+                byteArray16: &mut storage[n - 1],
+            },
         },
     }
 }

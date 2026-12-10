@@ -4,13 +4,51 @@
 [henrypp/simplewall](https://github.com/henrypp/simplewall), with a modern
 web UI and live per-app resource statistics.
 
-> **Status: v0.1.4.** The Windows path is now fully wired end-to-end:
+> **Status: v0.1.7.** The Windows path is now fully wired end-to-end:
 > the app ships with a `requireAdministrator` manifest, so the WFP engine
 > can install real default-deny + permit filters, per-app blocks, rule
 > conditions, and the live net-event feed. Monitoring reads real
 > per-process CPU/RAM and real per-connection TCP byte counters
 > (GetPerTcpConnectionEStats; UDP byte accounting lands in v0.2).
 > Non-Windows builds run the deterministic simulator (dev/CI only).
+> The full version history lives in `CHANGELOG.md`.
+
+## What's new in v0.1.7 (third-round audit: 10 parallel auditors)
+
+- **Byte totals fixed (critical)**: app "Total" columns accumulated the
+  whole cumulative level every tick — now only the per-tick delta.
+- **No more blanket filters**: apps with an unresolvable exe are skipped
+  with an error instead of silently installing an all-process
+  allow/block.
+- **Atomic filter rebuilds** (WFP transaction) and **exit teardown on
+  every path** (window close with `close_to_tray = false` no longer
+  leaves default-deny running).
+- **Events**: allow records enabled (keyword + subscription flags),
+  IPv4 addresses no longer octet-reversed, app names in the file log.
+- **IP ranges → exact `FWP_MATCH_RANGE`** (the old covering prefix
+  missed the top of most ranges; v6 ranges now parse at all).
+- **CSV**: RFC 4180 quoting + UTF-8 BOM (Excel-safe non-ASCII names).
+- **Windows test job in CI**, `--locked --all-targets` everywhere,
+  frontend `beforeBuildCommand` fixed to `../ui` (the release pipeline
+  could not build the UI at all), CPU% from sysinfo's windowed value,
+  timer expiry no longer re-fires every second, simulator pins the
+  Windows 4-filter semantics.
+
+## What's new in v0.1.6 (second-round audit fixes)
+
+- **Fixed the port encoding handed to the EStats API** (`to_mib_port`): ports were whole-dword byteswapped (port 0), so per-socket TCP byte counters could never work; roundtrip test added.
+- **Fixed the table row base offset**: rows start at offset 8 (4-byte header + alignment padding), not 4 — every parsed row was shifted by 4 bytes (garbage states/addresses).
+- **Fixed the pinned row sizes** to the real ABI (160/192/160/176) — the previous pins would fail a Windows test build outright.
+- **Fixed the tray Quit handler that never compiled on Windows** (`Arc` has no `lock()`): teardown now actually runs before exit.
+- Event timestamps now use the event's FILETIME (real classification time), not arrival time; disk rates are per-second; app totals (`bytes_in_total/out`) are finally written; CSV/log fields are quoted; the per-tick `app_id.leak()` was replaced with owned keys; PowerShell elevation passes the path via env var instead of an injectable string.
+
+## What's new in v0.1.5 (independent-audit fixes)
+
+- **Fixed the session-flag bug**: the engine opened a DYNAMIC WFP session, so every filter would be silently deleted when the app exited or crashed — the opposite of crash-safe. Sessions are now non-dynamic; persistence is owned by our purge-on-start + explicit teardown on quit.
+- **Fixed the connection-table parser**: it requested OWNER_PID table classes but parsed rows with wrong hand-counted strides (garbage PIDs, zeroed traffic). Rows are now read through the real MIB_*ROW_OWNER_MODULE types with size_of-driven strides, plus an ABI-size pinning test.
+- **Fixed scoped-rule blanket filters**: a rule with only v6 parts scoped to an app no longer installs an app-only (blanket) filter on v4 layers; family-mismatched layers are skipped, in both the Windows engine and the simulator (parity test updates included).
+- **Fixed disk rates**: sysinfo disk counters are cumulative — now diffed per pass instead of dividing the lifetime total by the interval.
+- Quit now tears down filters before exit; swallowed engine errors now surface in the UI status; missing @2x icon entry removed.
 
 ## What's new in v0.1.4
 
@@ -108,17 +146,19 @@ needed.
 
 ## CI/CD
 
-- **`ci.yml`** — on every push/PR: `cargo fmt --check`, `clippy -D
-  warnings` (Linux build), unit tests for all crates (the engine
-  simulator covers the domain logic on Linux), `tsc --noEmit`, plus a
-  Windows-target `cargo check` of the full workspace to keep the
-  windows-sys bindings compiling.
-- **`autofix.yml`** — if `cargo fmt` or eslint fixes apply, the job
-  commits them back to the branch (no human action needed).
+- **`ci.yml`** — on every push/PR: `cargo fmt --check`, workspace-wide
+  `clippy -D warnings` and unit tests on Linux (the engine simulator
+  covers the domain logic), `tsc --noEmit` + vite build, a cross-target
+  `cargo check --all-targets` against `x86_64-pc-windows-msvc` (keeps
+  the windows-sys bindings AND their `#[cfg(test)]` code type-checked),
+  and a windows-latest test job that executes the ABI pins for real.
+  All cargo steps run `--locked`.
+- **`autofix.yml`** — on CI failure it runs `cargo fmt` and commits any
+  changes back to the branch (Rust formatting only; the eslint script
+  in `ui/package.json` is currently a placeholder without plugins).
 - **`release.yml`** — pushing a tag `v*` builds the standalone binary on
-  `windows-latest` (NSIS installer + portable ZIP) and publishes them to
-  the GitHub release. Drafts are created by tag push; publishing happens
-  automatically on the release job.
+  `windows-latest` (NSIS installer + portable ZIP) and publishes them
+  immediately to the GitHub release (`releaseDraft: false`).
 
 ## Testing
 
@@ -135,7 +175,7 @@ API, so unit tests cover:
 - service lifecycle (install → allow app → quick-block → uninstall),
 - dashboard snapshot shape.
 
-E2E self-test (`cargo test -p xwall --test e2e`) drives the service
+E2E self-test (`cargo test -p xwall-app --test e2e`) drives the service
 lifecycle end-to-end with the simulator.
 
 ## Roadmap to v0.2

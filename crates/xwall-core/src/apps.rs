@@ -69,6 +69,14 @@ pub struct AppResourceStats {
     pub disk_write_rate: f64,
     /// When this sample was taken (unix ms).
     pub sampled_at: i64,
+    /// The per-socket cumulative level already folded into the app's
+    /// lifetime "total" columns on the previous tick. Totals must only
+    /// grow by the level DELTA; keeping the previous level here lets
+    /// aggregate compute it (not serialized: derived each session).
+    #[serde(skip)]
+    pub total_seen_in: u64,
+    #[serde(skip)]
+    pub total_seen_out: u64,
 }
 
 /// A tracked application.

@@ -138,16 +138,37 @@ impl Settings {
 
     pub fn load_from(path: &std::path::Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        let mut s: Settings = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        s.sanitize();
+        Ok(s)
     }
 
+    /// Clamp values that arrive out of range (hand-edited xwall.json or
+    /// a UI that sends 0/NaN): history length and intervals must stay
+    /// within sane bounds or the rings/loops misbehave or abort on
+    /// allocation.
+    pub fn sanitize(&mut self) {
+        self.stats_interval_ms = self.stats_interval_ms.clamp(250, 60_000);
+        self.stats_history_len = self.stats_history_len.clamp(16, 4096);
+        if self.log_size_limit_kb == 0 {
+            self.log_size_limit_kb = 1024;
+        }
+    }
+
+    /// Atomic save: write to a sibling temp file, then rename over the
+    /// target, so a crash mid-write cannot truncate the settings.
     pub fn save(&self) -> Result<(), String> {
         let path = Self::settings_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
     }
 }
 

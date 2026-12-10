@@ -32,8 +32,8 @@ export function ConnectionsPage({ snap, onAction }: { snap: DashboardSnapshot; o
             </tr>
           </thead>
           <tbody>
-            {conns.map((c, i) => (
-              <tr key={i}>
+            {conns.map((c) => (
+              <tr key={`${c.proto}-${c.local_addr}:${c.local_port}-${c.remote_addr}:${c.remote_port}-${c.pid}-${c.first_seen}`}>
                 <td title={c.app_id}>{c.app_id.split("\\").pop() || c.app_id}</td>
                 <td><span className={`badge ${c.proto}`}>{c.proto.toUpperCase()}</span></td>
                 <td className="mono">{c.local_addr}:{c.local_port}</td>

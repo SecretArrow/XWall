@@ -38,6 +38,37 @@ pub enum AddressFamily {
     Any,
 }
 
+/// Whether a rule's address family selector covers the given family.
+/// `layer_is_v6` is the family of the WFP layer being considered.
+pub fn family_allows(f: AddressFamily, layer_is_v6: bool) -> bool {
+    match f {
+        AddressFamily::Any => true,
+        AddressFamily::V4 => !layer_is_v6,
+        AddressFamily::V6 => layer_is_v6,
+    }
+}
+
+/// Whether a rule direction covers the given layer side.
+pub fn direction_allows_side(d: Direction, layer_is_inbound: bool) -> bool {
+    match d {
+        Direction::Any => true,
+        Direction::Outbound => !layer_is_inbound,
+        Direction::Inbound => layer_is_inbound,
+    }
+}
+
+/// Whether a part's address matcher can match the given family. A
+/// ports-only part (address `None`) fits any family.
+pub fn part_fits_family(address: &Option<AddressMatcher>, layer_is_v6: bool) -> bool {
+    match address {
+        None => true,
+        Some(AddressMatcher::Exact(IpAddr::V4(_))) => !layer_is_v6,
+        Some(AddressMatcher::Exact(IpAddr::V6(_))) => layer_is_v6,
+        Some(AddressMatcher::Range(a, _)) => a.is_ipv6() == layer_is_v6,
+        Some(AddressMatcher::Cidr(net, _)) => net.is_ipv6() == layer_is_v6,
+    }
+}
+
 /// IP protocol number (0 = any). TCP=6, UDP=17, ICMP=1, ICMPv6=58.
 pub type Protocol = u8;
 
@@ -178,14 +209,18 @@ impl Rule {
         }
     }
 
-    /// Effective sublayer weight for this rule's filters.
+    /// Effective sublayer weight for this rule's filters. A user-supplied
+    /// override is clamped into the valid sublayer ladder (0x08..0x0F):
+    /// below 0x08 an allow would sit under the default-deny (inert), above
+    /// 0x0F it would outrank the loopback permit and break loopback.
     pub fn effective_weight(&self) -> u8 {
-        self.weight.unwrap_or(match (self.kind, self.action) {
+        let base = self.weight.unwrap_or(match (self.kind, self.action) {
             (RuleKind::Blocklist, _) => weights::RULE_BLOCKLIST,
-            (_, RuleAction::Block) => weights::RULE_USER_BLOCK,
             (RuleKind::System, _) => weights::RULE_SYSTEM,
+            (_, RuleAction::Block) => weights::RULE_USER_BLOCK,
             (_, RuleAction::Allow) => weights::RULE_USER,
-        })
+        });
+        base.clamp(weights::LOWEST, weights::IMPORTANT)
     }
 }
 
@@ -220,9 +255,18 @@ fn parse_part(part: &str) -> Result<RulePart, String> {
             Some(p) => Some(parse_ports(p)?),
             None => None,
         };
-        let address = match split_cidr(addr_str) {
-            Some((net, bits)) => AddressMatcher::Cidr(parse_v6_token(net)?, bits),
-            None => AddressMatcher::Exact(parse_v6_token(addr_str)?),
+        // v6 ranges ("2001:db8::1-2001:db8::9"): split on the dash
+        // before exact/CIDR parsing (a bare parse would fail anyway).
+        let address = if addr_str.contains('-') && !addr_str.contains('/') {
+            let (a, b) = split_v6_range(addr_str)?;
+            validate_range(&a, &b)?;
+            AddressMatcher::Range(a, b)
+        } else if let Some((net, bits)) = split_cidr(addr_str) {
+            let ip = parse_v6_token(net)?;
+            validate_cidr_bits(&ip, bits)?;
+            AddressMatcher::Cidr(ip, bits)
+        } else {
+            AddressMatcher::Exact(parse_v6_token(addr_str)?)
         };
         return Ok(RulePart {
             address: Some(address),
@@ -237,9 +281,11 @@ fn parse_part(part: &str) -> Result<RulePart, String> {
     };
     let address = if let Some((net, bits)) = split_cidr(addr_str) {
         let ip: IpAddr = net.parse().map_err(|e| format!("bad address {net}: {e}"))?;
+        validate_cidr_bits(&ip, bits)?;
         AddressMatcher::Cidr(ip, bits)
     } else if addr_str.contains('-') {
         let (a, b) = split_range(addr_str)?;
+        validate_range(&a, &b)?;
         AddressMatcher::Range(a, b)
     } else {
         AddressMatcher::Exact(
@@ -303,6 +349,44 @@ fn split_range(s: &str) -> Result<(IpAddr, IpAddr), String> {
         .parse()
         .map_err(|e| format!("bad range end: {e}"))?;
     Ok((a, b))
+}
+
+/// Split a v6 range on the LAST dash ("2001:db8::1-2001:db8::9"): the
+/// v6 address itself contains no dashes, so the last one separates the
+/// two endpoints.
+fn split_v6_range(s: &str) -> Result<(IpAddr, IpAddr), String> {
+    let pos = s.rfind('-').ok_or("no dash")?;
+    let a: IpAddr = s[..pos]
+        .trim()
+        .parse()
+        .map_err(|e| format!("bad v6 range start: {e}"))?;
+    let b: IpAddr = s[pos + 1..]
+        .trim()
+        .parse()
+        .map_err(|e| format!("bad v6 range end: {e}"))?;
+    Ok((a, b))
+}
+
+/// Reject reversed ranges (lo > hi): the WFP layer would underflow the
+/// difference and the matcher would silently match nothing or everything.
+fn validate_range(lo: &IpAddr, hi: &IpAddr) -> Result<(), String> {
+    if lo > hi {
+        return Err(format!("range start {lo} is greater than range end {hi}"));
+    }
+    Ok(())
+}
+
+/// Reject impossible CIDR prefix lengths (/33 for v4, /129 for v6):
+/// they silently produce never-matching matchers.
+fn validate_cidr_bits(ip: &IpAddr, bits: u8) -> Result<(), String> {
+    let max = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if bits > max {
+        return Err(format!("prefix length /{bits} invalid for {ip}"));
+    }
+    Ok(())
 }
 
 fn parse_v6_token(s: &str) -> Result<IpAddr, String> {

@@ -5,7 +5,9 @@ import { fmtTime } from "./Dashboard";
 export function EventsPage({ snap }: { snap: DashboardSnapshot }) {
   const [filter, setFilter] = useState<"all" | "blocked" | "allowed">("all");
   const events = useMemo(() => {
-    const list = [...snap.events].reverse();
+    // Sort by seq (monotonic backend counter): mixed arrival vs event
+    // timestamps must not shuffle rows between refreshes.
+    const list = [...snap.events].sort((a, b) => b.seq - a.seq);
     if (filter === "blocked") return list.filter((e) => !e.allowed);
     if (filter === "allowed") return list.filter((e) => e.allowed);
     return list;

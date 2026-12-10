@@ -44,7 +44,8 @@ export function RulesPage({ onAction }: { onAction: (msg: string, kind?: "ok" | 
                       <>
                         <button className="btn small" onClick={() => setEditing({ ...r })}>Edit</button>
                         <button className="btn small danger" onClick={() => {
-                          deleteRule(r.name).then(() => { onAction(`Deleted rule ${r.name}`); reload(); });
+                          deleteRule(r.name).then(() => { onAction(`Deleted rule ${r.name}`); reload(); })
+                          .catch((e) => onAction(`Failed: ${String(e)}`, "danger"));
                         }}>Delete</button>
                       </>
                     )}
@@ -97,7 +98,9 @@ export function RulesPage({ onAction }: { onAction: (msg: string, kind?: "ok" | 
           </div>
           <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
             <button className="btn primary" onClick={() => {
-              upsertRule(editing).then(() => { onAction(`Saved rule ${editing.name}`); setEditing(null); reload(); });
+              if (!editing.name.trim()) { onAction("Rule name is required", "danger"); return; }
+              upsertRule(editing).then(() => { onAction(`Saved rule ${editing.name}`); setEditing(null); reload(); })
+                .catch((e) => onAction(`Failed: ${String(e)}`, "danger"));
             }}>Save</button>
             <button className="btn" onClick={() => setEditing(null)}>Cancel</button>
           </div>

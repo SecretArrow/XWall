@@ -67,8 +67,8 @@ const demoSnapshot = (): DashboardSnapshot => ({
     { id: "c:\\tools\\update.exe", name: "update.exe", kind: "regular", enabled: false, silent: true, undeletable: false, timer_until: null, cpu_percent: 0.4, memory_bytes: 32 * 1024 * 1024, net_rate_in: 0, net_rate_out: 0, net_bytes_in: 4 * 1e7, net_bytes_out: 2 * 1e6, connections: 0, disk_read_rate: 0, disk_write_rate: 0, comment: "" },
   ],
   connections: [
-    { local_addr: "192.168.1.10", local_port: 51234, remote_addr: "104.18.32.7", remote_port: 443, proto: "tcp", state: "Established", pid: 101, app_id: "c:\\tools\\browser.exe", bytes_in: 9e6, bytes_out: 1e6, rate_in: 84000, rate_out: 12000, first_seen: 0 },
-    { local_addr: "192.168.1.10", local_port: 51236, remote_addr: "8.8.8.8", remote_port: 53, proto: "udp", state: "Bound", pid: 102, app_id: "c:\\tools\\sync.exe", bytes_in: 2000, bytes_out: 900, rate_in: 400, rate_out: 200, first_seen: 0 },
+    { local_addr: "192.168.1.10", local_port: 51234, remote_addr: "104.18.32.7", remote_port: 443, proto: "tcp", state: "established", pid: 101, app_id: "c:\\tools\\browser.exe", bytes_in: 9e6, bytes_out: 1e6, rate_in: 84000, rate_out: 12000, first_seen: 0 },
+    { local_addr: "192.168.1.10", local_port: 51236, remote_addr: "8.8.8.8", remote_port: 53, proto: "udp", state: "bound", pid: 102, app_id: "c:\\tools\\sync.exe", bytes_in: 2000, bytes_out: 900, rate_in: 400, rate_out: 200, first_seen: 0 },
   ],
   events: [
     { seq: 1, ts: Date.now() - 4000, app_id: "c:\\tools\\update.exe", app_name: "update.exe", local_addr: "192.168.1.10", local_port: 49999, remote_addr: "13.107.4.50", remote_port: 443, proto: "tcp", allowed: false, filter_name: "#102", layer: "ALE_AUTH_CONNECT_V4", inbound: false },

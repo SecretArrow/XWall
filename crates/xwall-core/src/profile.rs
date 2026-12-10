@@ -133,12 +133,30 @@ impl Profile {
             }
         }
         for snap in &self.rules {
-            if rules
-                .iter()
-                .any(|r| r.name == snap.name && r.kind == RuleKind::User)
-            {
+            // Dedupe against rules of ANY kind by name: a saved user rule
+            // that collides with a builtin (System/Blocklist) name would
+            // create a duplicate entry sharing the same WFP owner key —
+            // touching one silently deletes the other's filters.
+            if rules.iter().any(|r| r.name == snap.name) {
+                // Same-name user rule: replace in place (saved decision
+                // wins over the stale in-memory copy).
+                if let Some(existing) = rules.iter_mut().find(|r| r.name == snap.name) {
+                    if existing.kind == RuleKind::User {
+                        existing.rule_remote = snap.rule_remote.clone();
+                        existing.rule_local = snap.rule_local.clone();
+                        existing.direction = snap.direction;
+                        existing.address_family = snap.address_family;
+                        existing.protocol = snap.protocol;
+                        existing.action = snap.action;
+                        existing.weight = snap.weight;
+                        existing.apps = snap.apps.clone();
+                        existing.enabled = snap.enabled;
+                        existing.readonly = snap.readonly;
+                    }
+                }
                 continue;
             }
+            let (_, parse_err) = crate::rules::parse_rule_string(&snap.rule_remote);
             let r = Rule {
                 name: snap.name.clone(),
                 rule_remote: snap.rule_remote.clone(),
@@ -151,19 +169,30 @@ impl Profile {
                 apps: snap.apps.clone(),
                 enabled: snap.enabled,
                 kind: snap.kind,
-                parse_error: None,
+                // Recompute on load: a rule saved with a bad string must
+                // keep showing its parse error after restart.
+                parse_error: parse_err,
                 readonly: snap.readonly,
             };
             rules.push(r);
         }
     }
 
+    /// Atomic save: write to a sibling temp file, then rename over the
+    /// target. A crash mid-write leaves the previous profile intact
+    /// instead of a truncated file (which silently lost every user
+    /// decision on the next boot).
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -273,6 +302,8 @@ mod tests {
         let mut apps = AppDb::new();
         p.merge_into(&mut apps, &mut rules);
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].rule_remote, "");
+        // Saved user decisions win over the stale in-memory copy: the
+        // profile is the durable record of what the user chose.
+        assert_eq!(rules[0].rule_remote, "1.1.1.1");
     }
 }

@@ -1,14 +1,21 @@
 //! Process resource sampling with the `sysinfo` crate.
 
 use xwall_core::apps::AppResourceStats;
+use xwall_core::stats::rate_per_sec;
 
 /// One process sample.
 #[derive(Debug, Clone, Default)]
 pub struct ProcSample {
     pub pid: u32,
     pub name: String,
-    /// Cumulative CPU time in milliseconds (sysinfo's seconds × 1000).
+    /// Cumulative CPU time in milliseconds (when the source provides it;
+    /// 0 when `cpu_percent` is supplied directly instead).
     pub cpu_ticks: u64,
+    /// Windowed CPU percentage from the source (sysinfo semantics: a
+    /// per-refresh-window value, NOT cumulative). When non-zero it is
+    /// used as-is; the tick differ is only a fallback for sources that
+    /// only have cumulative ticks.
+    pub cpu_percent: f32,
     /// Resident memory bytes.
     pub memory: u64,
     /// Cumulative disk bytes read/written if available.
@@ -19,7 +26,7 @@ pub struct ProcSample {
     pub disk_write_rate: f64,
     /// Total inbound bytes reported by the engine (socket-based).
     pub bytes_in: u64,
-    /// Total outbound bytes reported by the engine.
+    /// Total outbound bytes reported by the engine (socket-based).
     pub bytes_out: u64,
 }
 
@@ -56,11 +63,15 @@ impl Sampler {
         let mut out = Vec::with_capacity(samples.len());
         for s in samples {
             let (cpu_percent, rate_in, rate_out) = if let Some(p) = self.prev.get(&s.pid) {
-                let cpu = {
-                    // `cpu_ticks` is cumulative CPU-milliseconds; a process
-                    // that burns one core for the whole window scores
-                    // 100 %/core, so divide by the core count for a
-                    // system-wide figure.
+                // Prefer the source's windowed percentage when supplied:
+                // differencing two windowed values measures only the
+                // CHANGE between windows (steady processes read 0%).
+                let cpu = if s.cpu_percent > 0.0 {
+                    s.cpu_percent as f64
+                } else {
+                    // Fallback: `cpu_ticks` is cumulative CPU-milliseconds;
+                    // one core fully busy for the whole window scores
+                    // 100%/core, so divide by cores for a system-wide figure.
                     let delta_ms = s.cpu_ticks.saturating_sub(p.cpu_ticks) as f64;
                     delta_ms / dt as f64 / cores * 100.0
                 };
@@ -68,7 +79,19 @@ impl Sampler {
                 let ro = xwall_core::stats::rate_per_sec(p.bytes_out, s.bytes_out, dt);
                 (cpu as f32, ri, ro)
             } else {
-                (0.0, 0.0, 0.0)
+                // First pass for this pid: the source's windowed value is
+                // valid immediately (the tick differ needs two passes).
+                (s.cpu_percent, 0.0, 0.0)
+            };
+            // Disk rates: sysinfo counters are cumulative since process
+            // start, so the rate is the per-second delta (rate_per_sec
+            // also guards dt == 0 and counter resets).
+            let (drr, dwr) = match self.prev.get(&s.pid) {
+                Some(prev) => (
+                    rate_per_sec(prev.disk_read, s.disk_read, dt),
+                    rate_per_sec(prev.disk_written, s.disk_written, dt),
+                ),
+                None => (0.0, 0.0),
             };
             out.push((
                 s.pid,
@@ -80,9 +103,11 @@ impl Sampler {
                     net_bytes_in: s.bytes_in,
                     net_bytes_out: s.bytes_out,
                     connections: 0,
-                    disk_read_rate: s.disk_read_rate,
-                    disk_write_rate: s.disk_write_rate,
+                    disk_read_rate: drr,
+                    disk_write_rate: dwr,
                     sampled_at: now_ms as i64,
+                    total_seen_in: 0,
+                    total_seen_out: 0,
                 },
             ));
             self.prev.insert(s.pid, s.clone());
@@ -130,6 +155,7 @@ mod tests {
             pid: 1,
             name: "a".into(),
             cpu_ticks: 0,
+            cpu_percent: 0.0,
             memory: 0,
             disk_read: 0,
             disk_written: 0,
@@ -143,6 +169,7 @@ mod tests {
             pid: 1,
             name: "a".into(),
             cpu_ticks: 500, // 500 CPU-ms over a 1000ms window = 50% of one core
+            cpu_percent: 0.0,
             memory: 0,
             disk_read: 0,
             disk_written: 0,
@@ -169,6 +196,7 @@ mod tests {
             pid,
             name: "x".into(),
             cpu_ticks: ticks,
+            cpu_percent: 0.0,
             memory: 0,
             disk_read: 0,
             disk_written: 0,

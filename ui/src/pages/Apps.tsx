@@ -84,7 +84,8 @@ export function AppsPage({ snap, onAction }: { snap: DashboardSnapshot; onAction
                       <button className="btn small" onClick={() => toggle(a.id, true, a.name)}>Allow</button>
                     )}
                     <button className="btn small danger" onClick={() => {
-                      quickBlock(a.id).then(() => onAction(`Quick blocked ${a.name}`, "danger"));
+                      quickBlock(a.id).then(() => onAction(`Quick blocked ${a.name}`, "danger"))
+                      .catch((e) => onAction(`Failed: ${String(e)}`, "danger"));
                     }}>⚡</button>
                   </div>
                 </td>
