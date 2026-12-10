@@ -167,6 +167,9 @@ impl WfpEngine {
     /// it survive the session close; our explicit crash-safe start (purge
     /// + rebuild in `install`/`apply_all_filters`) then owns their
     /// lifecycle instead of the OS silently deleting them.
+    ///
+    /// `temporary` marks a boot-time-only install.
+    #[allow(clippy::doc_lazy_continuation)]
     pub fn install(&self, temporary: bool) -> Result<(), WfpError> {
         let mut session: FWPM_SESSION0 = unsafe { mem::zeroed() };
         session.flags = 0; // 0x1 would be FWPM_SESSION_FLAG_DYNAMIC —
@@ -408,8 +411,7 @@ impl WfpEngine {
             )));
         }
         let engine = self.open()?;
-        let mut conds: Vec<Cond> = Vec::new();
-        conds.push(Cond::AppBlob(app_blob.to_vec()));
+        let conds: Vec<Cond> = vec![Cond::AppBlob(app_blob.to_vec())];
         let weight = if allow {
             xwall_core::rules::weights::APP
         } else {
@@ -691,7 +693,7 @@ enum Side {
     Inbound,
 }
 
-const LAYERS: &[(windows_sys::core::GUID, &'static str, Side)] = &[
+const LAYERS: &[(windows_sys::core::GUID, &str, Side)] = &[
     (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "v4", Side::Outbound),
     (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "v6", Side::Outbound),
     (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "v4", Side::Inbound),
@@ -798,11 +800,9 @@ fn prefix_to_v4_mask(bits: u8) -> u32 {
 
 fn v6_network(addr: [u8; 16], bits: u8) -> [u8; 16] {
     let mut net = [0u8; 16];
-    let full = (bits / 8) as usize;
-    for i in 0..full.min(16) {
-        net[i] = addr[i];
-    }
-    if full < 16 && bits % 8 != 0 {
+    let full = (bits.div_ceil(8)) as usize;
+    net[..full.min(16)].copy_from_slice(&addr[..full.min(16)]);
+    if full < 16 && !bits.is_multiple_of(8) {
         let mask = 0xFFu8 << (8 - (bits % 8));
         net[full] = addr[full] & mask;
     }

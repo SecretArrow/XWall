@@ -79,7 +79,7 @@ impl ConnectionTable {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let dt = now_ms.saturating_sub(self.last_tick_ms).max(1).min(60_000);
+        let dt = now_ms.saturating_sub(self.last_tick_ms).clamp(1, 60_000);
         let mut rows = unsafe { enumerate_sockets(&mut self.stats_enabled)? };
         // Drop stats bookkeeping for sockets that no longer exist. Build
         // the key set once (O(n)) instead of re-hashing a SocketKey per

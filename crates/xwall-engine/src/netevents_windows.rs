@@ -299,8 +299,8 @@ fn blob_to_id(blob: &FWP_BYTE_BLOB) -> String {
     }
     let bytes = unsafe { std::slice::from_raw_parts(blob.data, blob.size as usize) };
     let mut out = String::with_capacity(bytes.len() / 2);
-    for c in bytes.chunks_exact(2) {
-        let u = u16::from_le_bytes([c[0], c[1]]);
+    for c in bytes.as_chunks::<2>().0 {
+        let u = u16::from_le_bytes(*c);
         if u == 0 {
             break;
         }

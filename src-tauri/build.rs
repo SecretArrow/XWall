@@ -1,5 +1,3 @@
-use tauri_build::Attributes;
-
 #[cfg(target_os = "windows")]
 const MANIFEST: &str = r#"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -36,12 +34,28 @@ const MANIFEST: &str = r#"
 "#;
 
 fn main() {
-    let mut attrs = Attributes::new();
     #[cfg(target_os = "windows")]
-    {
+    let attrs = {
         // Firewall apps must run elevated or WFP denies every call.
-        attrs =
-            attrs.windows_attributes(tauri_build::WindowsAttributes::new().app_manifest(MANIFEST));
+        tauri_build::Attributes::new()
+            .windows_attributes(tauri_build::WindowsAttributes::new().app_manifest(MANIFEST))
+    };
+    #[cfg(not(target_os = "windows"))]
+    let attrs = tauri_build::Attributes::new();
+    // `try_build` panics inside tauri-winres when the RC compiler is
+    // missing (e.g. `cargo check` cross-compiling to msvc on Linux
+    // without llvm-rc). Resource embedding only matters for the final
+    // Windows artifact, which CI builds natively with a full MSVC
+    // toolchain, so skip it when no RC tool is available.
+    match tauri_build::try_build(attrs) {
+        Ok(()) => {}
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("llvm-rc") || msg.contains("rc.exe") || msg.contains("NotAttempted") {
+                println!("cargo:warning=skipping Windows resource embedding (no RC tool on this host): {msg}");
+                return;
+            }
+            panic!("failed to run tauri-build: {e}");
+        }
     }
-    tauri_build::try_build(attrs).expect("failed to run tauri-build");
 }

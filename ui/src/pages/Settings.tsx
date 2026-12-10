@@ -2,6 +2,19 @@ import { useEffect, useState } from "react";
 import type { AppStatus, Settings } from "../types";
 import { exportData, getSettings, getStatus, saveSettings, setAutostart } from "../api";
 
+// Module-level so it is never recreated during render (react-hooks rule).
+function Toggle({ label, value, onChange, hint }: { label: string; value: boolean; onChange: (v: boolean) => void; hint?: string }) {
+  return (
+    <div className="setting-row">
+      <div>
+        <div className="label">{label}</div>
+        {hint && <div className="hint">{hint}</div>}
+      </div>
+      <div className={`toggle ${value ? "on" : ""}`} onClick={() => onChange(!value)} />
+    </div>
+  );
+}
+
 export function SettingsPage({ onAction }: { onAction: (msg: string, kind?: "ok" | "danger") => void }) {
   const [s, setS] = useState<Settings | null>(null);
   const [status, setStatus] = useState<AppStatus | null>(null);
@@ -13,16 +26,6 @@ export function SettingsPage({ onAction }: { onAction: (msg: string, kind?: "ok"
   if (!s) return <div className="empty">Loading…</div>;
 
   const upd = (patch: Partial<Settings>) => setS({ ...s, ...patch });
-
-  const Toggle = ({ label, value, onChange, hint }: { label: string; value: boolean; onChange: (v: boolean) => void; hint?: string }) => (
-    <div className="setting-row">
-      <div>
-        <div className="label">{label}</div>
-        {hint && <div className="hint">{hint}</div>}
-      </div>
-      <div className={`toggle ${value ? "on" : ""}`} onClick={() => onChange(!value)} />
-    </div>
-  );
 
   const doExport = (kind: string, format: string) => {
     exportData(kind, format)

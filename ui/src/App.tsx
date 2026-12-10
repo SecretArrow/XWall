@@ -42,12 +42,18 @@ export default function App() {
   }, []);
 
   // Detect Tauri availability; fall back to demo data in a plain browser.
+  // Note: the set-state calls below run synchronously in the effect
+  // body; they are one-shot initialisation writes (browser-mode flag +
+  // first demo frame), not reactive cascades, so the lint rule is
+  // relaxed here deliberately.
+  // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => {
     const tauri = (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     const hasTauri = !!tauri;
     setBrowserFallback(!hasTauri);
     if (!hasTauri) {
       // Browser dev mode: render demo data on a live timer.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setSnap(demoDashboard());
       const iv = setInterval(() => setSnap(demoDashboard()), 1000);
       return () => clearInterval(iv);

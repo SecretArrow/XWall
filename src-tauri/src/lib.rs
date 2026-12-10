@@ -319,8 +319,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let _ = app.get_webview_window("main").map(|w| {
-                w.show();
-                w.set_focus();
+                let _ = w.show();
+                let _ = w.set_focus();
             });
         }))
         .plugin(tauri_plugin_opener::init())
@@ -387,11 +387,10 @@ pub fn run() {
                     &quit,
                 ],
             )?;
-            let svc = service.clone();
             let tray = TrayIconBuilder::with_id("main")
                 .icon(
                     app.default_window_icon()
-                        .map(|i| i.clone())
+                        .cloned()
                         .unwrap_or_else(|| tauri::image::Image::new(&[], 0, 0)),
                 )
                 .tooltip("XWall")
